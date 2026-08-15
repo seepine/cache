@@ -8,8 +8,9 @@ import type {
 } from './types'
 import { genRandomInteger, parseTtlSecond, sleep } from './utils'
 export * from './types'
+export type GloalKeys = string
 
-export class Cache {
+export class Cache<Keys = GloalKeys> {
   private options: CacheOptions
   private asyncLock: AsyncLock
   private isMemoryMode: boolean
@@ -46,7 +47,7 @@ export class Cache {
    * @param ttl 过期时间，单位秒，也支持字符串格式如 '10s', '5m' 等
    * @returns 当前实例
    */
-  async set<T>(key: string, value: T, ttl?: TtlValue): Promise<this> {
+  async set<T>(key: Keys, value: T, ttl?: TtlValue): Promise<this> {
     const ttlSecond = parseTtlSecond(ttl)
     const k = `${this.options.namespace}:cache:${key}`
     if (this.isMemoryMode) {
@@ -69,7 +70,7 @@ export class Cache {
    * @param key 缓存键
    * @returns 缓存值或undefined
    */
-  async get<T>(key: string): Promise<T | undefined> {
+  async get<T>(key: Keys): Promise<T | undefined> {
     const k = `${this.options.namespace}:cache:${key}`
     if (this.isMemoryMode) {
       return this.memoryCache?.get(k)
@@ -93,7 +94,7 @@ export class Cache {
    * 删除缓存
    * @param key 缓存键
    */
-  async del(key: string): Promise<void> {
+  async del(key: Keys): Promise<void> {
     const k = `${this.options.namespace}:cache:${key}`
     if (this.isMemoryMode) {
       this.memoryCache?.delete(k)
@@ -114,7 +115,7 @@ export class Cache {
    * @returns 缓存值
    */
   async getOrSet<T>(
-    key: string,
+    key: Keys,
     getFn: () => Promise<T> | T,
     ttl?: TtlValue,
   ): Promise<T> {
@@ -156,7 +157,7 @@ export class Cache {
    * @returns 函数执行结果
    */
   async lock<T>(
-    key: string,
+    key: Keys,
     fn: () => Promise<T> | T,
     timeoutSeconds?: number,
   ): Promise<T> {
