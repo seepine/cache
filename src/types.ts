@@ -16,6 +16,7 @@ export abstract class CacheAdapter {
    * @param key 缓存键
    * @param value 缓存值
    * @param expireSeconds 过期时间，单位秒
+   * @remarks 当键已存在时必须 reject 一个 Error，供上层 Cache.lock 等场景做重试判断
    */
   abstract setnx<T>(
     key: string,
