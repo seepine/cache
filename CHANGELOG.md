@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file. See [commit-and-tag-version](https://github.com/absolute-version/commit-and-tag-version) for commit guidelines.
 
+## [0.1.4](https://github.com/seepine/cache/compare/v0.1.3...v0.1.4) (2026-08-15)
+
+
+### Features
+
+* add file adapt ([f487d14](https://github.com/seepine/cache/commit/f487d141f37a409ee0be22b02c96032dba8be15e))
+* add Keys type of Cache ([8f5902b](https://github.com/seepine/cache/commit/8f5902b2336f1d973562bba7333a8883625c2fe5))
+
 ## [0.1.3](https://github.com/seepine/cache/compare/v0.1.2...v0.1.3) (2026-03-15)
 
 
