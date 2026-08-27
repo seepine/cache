@@ -16,6 +16,10 @@
       "import": "./dist/adapt/bun.mjs",
       "require": "./dist/adapt/bun.cjs"
     },
+    "./adapt/file": {
+      "import": "./dist/adapt/file.mjs",
+      "require": "./dist/adapt/file.cjs"
+    },
     "./package.json": "./package.json"
   },
   "keywords": [
