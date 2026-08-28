@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { createHash } from 'crypto'
 import {
   mkdir,
   mkdtemp,
@@ -88,14 +89,28 @@ describe('FileAdapter（基础功能）', () => {
     expect(files).toHaveLength(0)
   })
 
-  it('set 使用 base64url 编码文件名，并分别保存元数据和数据', async () => {
-    await client.set('user:secret', 1)
+  it('set 使用固定长度 SHA-256 摘要作为文件名', async () => {
+    const key = 'user:secret'
+    await client.set(key, 1)
     const files = await readdir(dir)
-    const paths = cacheFilePaths(dir, 'user:secret')
+    const paths = cacheFilePaths(dir, key)
 
     expect(files.sort()).toEqual([paths.dataName, paths.metaName].sort())
-    expect(files.every((file) => !file.includes('user:secret'))).toBe(true)
-    expect(files.every((file) => !file.includes(':'))).toBe(true)
+    expect(files.every((file) => /^[a-f0-9]{64}_(meta|data)$/.test(file))).toBe(
+      true,
+    )
+  })
+
+  it('set 可以持久化包含长中文 JSON 内容的 key', async () => {
+    const key = `tool_${JSON.stringify({ input: '中文内容'.repeat(1000) })}`
+    const value = { cached: true }
+
+    await client.set(key, value)
+
+    expect(await client.get(key)).toEqual(value)
+    const files = await readdir(dir)
+    expect(files).toHaveLength(2)
+    expect(files.every((file) => Buffer.byteLength(file) === 69)).toBe(true)
   })
 
   it('setnx：同一个 key 第二次设置会失败并 reject', async () => {
@@ -158,28 +173,13 @@ describe('FileAdapter（基础功能）', () => {
   })
 
   it('setnx 写入 Blob 期间，并发 get 会等待完整数据', async () => {
-    let markStarted!: () => void
-    let releaseWrite!: () => void
-    const started = new Promise<void>((resolve) => {
-      markStarted = resolve
-    })
-    const writeGate = new Promise<void>((resolve) => {
-      releaseWrite = resolve
-    })
+    const delayedBlob = createDelayedBlob()
 
-    class DelayedBlob extends Blob {
-      override async arrayBuffer(): Promise<ArrayBuffer> {
-        markStarted()
-        await writeGate
-        return super.arrayBuffer()
-      }
-    }
-
-    const setting = client.setnx('delayed-binary', new DelayedBlob(['data']))
-    await started
+    const setting = client.setnx('delayed-binary', delayedBlob.blob)
+    await delayedBlob.started
     const reading = client.get<ArrayBuffer>('delayed-binary')
     await new Promise((resolve) => setTimeout(resolve, 10))
-    releaseWrite()
+    delayedBlob.release()
 
     await setting
     const result = await reading
@@ -242,54 +242,40 @@ describe('FileAdapter（基础功能）', () => {
     await expect(client.expire('k', -1)).rejects.toThrow('expire cache failed')
   })
 
-  it('clear(前缀) 只会清理这个前缀的数据', async () => {
-    const ns = 'user'
-    const keyA = `${ns}:name`
-    const keyB = `${ns}:age`
-    const otherKey = 'order:id'
+  it('clear 会忽略 namespace 并清空整个目录', async () => {
+    await client.set('user:name', 'tom')
+    await client.set('order:id', '1001')
+    await writeRaw(join(dir, 'not-cache'), 'junk')
+    await mkdir(join(dir, 'nested'))
+    await writeRaw(join(dir, 'nested', 'file'), 'junk')
 
-    await client.set(keyA, 'tom')
-    await client.set(keyB, '18')
-    await client.set(otherKey, '1001')
-    await client.clear(ns)
-
-    expect(await client.get(keyA)).toBeUndefined()
-    expect(await client.get(keyB)).toBeUndefined()
-    expect(await client.get<string>(otherKey)).toBe('1001')
-  })
-
-  it("clear('') 可以清空全部数据", async () => {
-    await client.set('name', 'tom')
-    await client.set('user:age', '18')
-
-    await client.clear('')
-
-    expect(await client.get('name')).toBeUndefined()
-    expect(await client.get('user:age')).toBeUndefined()
-  })
-
-  it("clear('') 会清空整个目录，包括非缓存文件", async () => {
-    await client.set('a', 1)
-    await writeRaw(join(dir, '.DS_Store'), 'mac')
-    await client.clear('')
-    const files = await readdir(dir)
-    expect(files).toHaveLength(0)
-  })
-
-  it('clear(前缀) 对非缓存文件名解码失败时安全跳过，不影响其它文件', async () => {
-    await client.set('a', 1)
-    await client.set('user:1', 'tom')
-    // 写入非 base64url 编码的非法文件名
-    await writeRaw(join(dir, 'not-base64!!!'), 'junk')
     await client.clear('user')
-    const files = await readdir(dir)
-    const userPaths = cacheFilePaths(dir, 'user:1')
-    // 解码失败的文件被保留，user:1 被删除，其它保留
-    expect(files).toContain('not-base64!!!')
-    expect(files).not.toContain(userPaths.metaName)
-    expect(files).not.toContain(userPaths.dataName)
-    // 'a' 不在 user 前缀下，仍保留
-    expect(await client.get('a')).toBe(1)
+
+    expect(await readdir(dir)).toEqual([])
+  })
+
+  it('clear 会等待正在进行的写入后再删除目录', async () => {
+    const delayedBlob = createDelayedBlob()
+
+    const setting = client.set('delayed-clear', delayedBlob.blob)
+    await delayedBlob.started
+    const clearing = client.clear('')
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    delayedBlob.release()
+
+    await setting
+    await clearing
+    expect(await readdir(dir)).toEqual([])
+  })
+
+  it('clear 重建目录后可以继续写入缓存', async () => {
+    await client.set('before-clear', 'value')
+
+    await client.clear('')
+    await client.set('after-clear', 'value')
+
+    expect(await client.get('after-clear')).toBe('value')
+    expect(await readdir(dir)).toHaveLength(2)
   })
 
   it('close 可以正常调用', async () => {
@@ -307,9 +293,9 @@ describe('FileAdapter（基础功能）', () => {
 })
 
 const cacheFilePaths = (dir: string, key: string) => {
-  const encodedKey = Buffer.from(key, 'utf-8').toString('base64url')
-  const metaName = `${encodedKey}_meta`
-  const dataName = `${encodedKey}_data`
+  const keyHash = createHash('sha256').update(key, 'utf-8').digest('hex')
+  const metaName = `${keyHash}_meta`
+  const dataName = `${keyHash}_data`
   return {
     meta: join(dir, metaName),
     data: join(dir, dataName),
@@ -318,9 +304,31 @@ const cacheFilePaths = (dir: string, key: string) => {
   }
 }
 
-/**
- * 直接写文件的辅助函数，用于构造被破坏的缓存文件
- */
 const writeRaw = async (fp: string, content: string): Promise<void> => {
   await writeFile(fp, content, 'utf-8')
+}
+
+const createDelayedBlob = () => {
+  let markStarted!: () => void
+  let release!: () => void
+  const started = new Promise<void>((resolve) => {
+    markStarted = resolve
+  })
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+
+  class DelayedBlob extends Blob {
+    override async arrayBuffer(): Promise<ArrayBuffer> {
+      markStarted()
+      await gate
+      return super.arrayBuffer()
+    }
+  }
+
+  return {
+    blob: new DelayedBlob(['data']),
+    started,
+    release,
+  }
 }

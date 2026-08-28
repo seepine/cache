@@ -5,14 +5,16 @@
  * 但 read-modify-write 类的操作（如 expire）通过 tmp+rename 实现原子替换，
  * 不保证多个 FileAdapter 实例或多进程对同一 dir 的强一致性。
  * 如需跨进程强一致，请使用 Redis 适配器。
+ * clear 会清空整个 dir，该目录不应存放非缓存数据。
  */
 import AsyncLock from 'async-lock'
+import { createHash } from 'crypto'
 import {
   access,
   mkdir,
-  readdir,
   readFile,
   rename,
+  rm,
   unlink,
   writeFile,
 } from 'fs/promises'
@@ -27,12 +29,6 @@ const safeStringify = (value: unknown): string => {
     return '[unserializable]'
   }
 }
-
-const encodeKey = (key: string) =>
-  Buffer.from(key, 'utf-8').toString('base64url')
-
-const decodeKey = (encoded: string) =>
-  Buffer.from(encoded, 'base64url').toString('utf-8')
 
 /**
  * 标识 data 文件的数据类型
@@ -150,7 +146,8 @@ export class FileAdapter implements CacheAdapter {
   }
 
   private filePath(key: string): string {
-    return join(this.dir, encodeKey(key))
+    const keyHash = createHash('sha256').update(key, 'utf-8').digest('hex')
+    return join(this.dir, keyHash)
   }
 
   private metaPath(key: string): string {
@@ -305,53 +302,11 @@ export class FileAdapter implements CacheAdapter {
     })
   }
 
-  async clear(namespace: string): Promise<void> {
+  async clear(_namespace: string): Promise<void> {
     await this.runExclusive(async () => {
-      const trimmed = namespace.trim()
-      const prefix = trimmed.length > 0 ? `${trimmed}:` : ''
-      let files: string[]
-      try {
-        files = await readdir(this.dir)
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === 'ENOENT') return
-        throw e
-      }
-      // meta / data 文件成对出现，按“键编码”去重后再统一删除
-      const seen = new Set<string>()
-      const targets: string[] = []
-      for (const f of files) {
-        let keyPart: string
-        if (f.endsWith(META_SUFFIX)) {
-          keyPart = f.slice(0, -META_SUFFIX.length)
-        } else if (f.endsWith(DATA_SUFFIX)) {
-          keyPart = f.slice(0, -DATA_SUFFIX.length)
-        } else {
-          // 兼容旧格式的裸文件
-          keyPart = f
-        }
-        if (seen.has(keyPart)) continue
-        if (prefix !== '') {
-          try {
-            if (!decodeKey(keyPart).startsWith(prefix)) continue
-          } catch {
-            continue
-          }
-        }
-        seen.add(keyPart)
-        targets.push(keyPart)
-      }
-      await Promise.all(
-        targets.flatMap((k) => {
-          const meta = join(this.dir, `${k}${META_SUFFIX}`)
-          const data = join(this.dir, `${k}${DATA_SUFFIX}`)
-          return [
-            unlink(meta).catch(() => {}),
-            unlink(data).catch(() => {}),
-            // 删除可能存在的旧格式裸文件
-            unlink(join(this.dir, k)).catch(() => {}),
-          ]
-        }),
-      )
+      await rm(this.dir, { recursive: true, force: true })
+      this.ensureDirPromise = null
+      await this.ensureDir()
     })
   }
 
