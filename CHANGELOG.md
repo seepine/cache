@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file. See [commit-and-tag-version](https://github.com/absolute-version/commit-and-tag-version) for commit guidelines.
 
+## [0.1.6](https://github.com/seepine/cache/compare/v0.1.5...v0.1.6) (2026-08-28)
+
+
+### Bug Fixes
+
+* **file:** hash filenames for long cache keys ([0ffa6e2](https://github.com/seepine/cache/commit/0ffa6e251451a09bcba9f96dee6895f7084fd1cd))
+
 ## [0.1.5](https://github.com/seepine/cache/compare/v0.1.4...v0.1.5) (2026-08-27)
 
 
