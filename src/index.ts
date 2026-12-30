@@ -1,3 +1,4 @@
+import { AsyncResource } from 'node:async_hooks'
 import { LRUCache } from 'lru-cache'
 import AsyncLock from 'async-lock'
 import type {
@@ -170,9 +171,10 @@ export class Cache<Keys = GloalKeys> {
       )
     }
     const adapter = this.adapter
-    // 若redis未配置，则降级为单机锁
     if (adapter === undefined) {
-      return await this.asyncLock.acquire(lockKey, fn, {
+      // async-lock 在上一位持锁者的上下文中唤醒队列，排队前绑定调用者的上下文。
+      const task = this.asyncLock.isBusy(lockKey) ? AsyncResource.bind(fn) : fn
+      return await this.asyncLock.acquire(lockKey, task, {
         timeout: timeout * 1000, // async-lock 期望毫秒，0 * 1000 = 0 仍代表无限等待
       })
     }

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { Cache } from '.'
 import { sleep } from './utils'
@@ -130,6 +131,38 @@ describe('Cache.lock（无 adapter）', () => {
 
     expect(result).toEqual(['ok', 'ok', 'ok'])
     expect(maxRunning).toBe(1)
+  })
+
+  it('同一把锁的排队回调保留各自的异步上下文，包括无上下文的调用', async () => {
+    const context = new AsyncLocalStorage<string>()
+    const run = () =>
+      cache.lock('order', async () => {
+        await Promise.resolve()
+        return context.getStore()
+      })
+
+    const result = await Promise.all([
+      context.run('first', run),
+      run(),
+      context.run('last', run),
+    ])
+    expect(result).toEqual(['first', undefined, 'last'])
+  })
+
+  it('getOrSet：前一个请求失败后，排队请求在自己的上下文中加载数据', async () => {
+    const context = new AsyncLocalStorage<string>()
+    const first = context.run('first', () =>
+      cache.getOrSet('key', () => {
+        throw new Error('加载失败')
+      }),
+    )
+    const second = context.run('second', () =>
+      cache.getOrSet('key', () => context.getStore()),
+    )
+
+    await expect(first).rejects.toThrow('加载失败')
+    expect(await second).toBe('second')
+    expect(await cache.get('key')).toBe('second')
   })
 
   it('超时时间小于 0 时会报错', async () => {
