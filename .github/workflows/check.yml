@@ -48,6 +48,9 @@ jobs:
 
       - name: Test Bun Adapter
         run: bun test src/adapt/bun.test.ts
+        env:
+          CACHE_TEST_REDIS_URL: redis://127.0.0.1:6379
+          CACHE_TEST_REDIS_ALLOW_CLEAR_ALL: '1'
 
       - name: Coverage
         run: npm run coverage
