@@ -7,6 +7,7 @@ import {
   expect,
   it,
 } from 'bun:test'
+import { Cache } from '../index'
 import { BunRedisAdapter } from './bun'
 
 const TEST_REDIS_URL = process.env.CACHE_TEST_REDIS_URL
@@ -20,19 +21,17 @@ function getTestRedisUrl(): string {
 }
 
 const describeWithRedis = TEST_REDIS_URL ? describe : describe.skip
-const describeDisposable =
-  TEST_REDIS_URL && ALLOW_CLEAR_ALL ? describe : describe.skip
+const itDisposable = ALLOW_CLEAR_ALL ? it : it.skip
 
 const testRunId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-const testPrefix = `cache-test:${testRunId}`
-const sentinelPrefix = `cache-test-sentinel:${testRunId}`
-const sentinelKey = `${sentinelPrefix}:keep`
+const testPrefix = `cache-test-${testRunId}`
+const sentinelKey = `cache-test-sentinel:${testRunId}:keep`
 
 describeWithRedis('BunRedisAdapter（基础功能）', () => {
   let client: BunRedisAdapter
   let namespace: string
   let namespaceCount = 0
-  const testKey = (name: string) => `${namespace}:${name}`
+  const testKey = (name: string) => `${namespace}:cache:${name}`
 
   beforeAll(async () => {
     const setupClient = new BunRedisAdapter(getTestRedisUrl())
@@ -45,7 +44,7 @@ describeWithRedis('BunRedisAdapter（基础功能）', () => {
 
   beforeEach(() => {
     namespaceCount += 1
-    namespace = `${testPrefix}:${namespaceCount}`
+    namespace = `${testPrefix}-${namespaceCount}`
     client = new BunRedisAdapter(getTestRedisUrl())
   })
 
@@ -63,7 +62,7 @@ describeWithRedis('BunRedisAdapter（基础功能）', () => {
       expect(await verifyClient.get<string>(sentinelKey)).toBe('keep')
     } finally {
       try {
-        await verifyClient.clear(sentinelPrefix)
+        await verifyClient.del(sentinelKey)
       } finally {
         await verifyClient.close()
       }
@@ -104,45 +103,86 @@ describeWithRedis('BunRedisAdapter（基础功能）', () => {
     expect(await client.get(key)).toBeUndefined()
   })
 
-  it('clear(前缀) 只会清理这个前缀的数据', async () => {
-    const keyA = testKey('name')
-    const keyB = testKey('age')
+  /** 同时验证清理边界，并按原始键名回收测试数据。 */
+  async function checkClearScope(
+    target: string,
+    removed: string[],
+    kept: string[],
+  ): Promise<void> {
+    const keys = [...removed, ...kept]
+    try {
+      for (const key of keys) {
+        await client.set(key, key)
+      }
+      await client.clear(target)
+      for (const key of removed) {
+        expect(await client.get(key)).toBeUndefined()
+      }
+      for (const key of kept) {
+        expect(await client.get<string>(key)).toBe(key)
+      }
+    } finally {
+      for (const key of keys) {
+        await client.del(key)
+      }
+    }
+  }
 
-    await client.set(keyA, 'tom')
-    await client.set(keyB, '18')
-    await client.clear(namespace)
-
-    expect(await client.get(keyA)).toBeUndefined()
-    expect(await client.get(keyB)).toBeUndefined()
+  it('clear 只删除当前命名空间的缓存，保留两类锁和其他数据', async () => {
+    await checkClearScope(
+      namespace,
+      [testKey('name'), testKey('age')],
+      [
+        `${namespace}:lock:name`,
+        `${namespace}:load:name`,
+        `${namespace}:name`,
+        `${namespace}2:cache:name`,
+      ],
+    )
     expect(await client.get<string>(sentinelKey)).toBe('keep')
   })
-})
 
-describeDisposable('BunRedisAdapter.clear 全量清理（仅可销毁测试库）', () => {
-  let client: BunRedisAdapter
-
-  beforeEach(() => {
-    client = new BunRedisAdapter(getTestRedisUrl())
+  it('通配符和反斜杠按字面量匹配', async () => {
+    const special = `${namespace}*?[ab]\\x`
+    await checkClearScope(
+      special,
+      [`${special}:cache:k`],
+      [`${namespace}12ax:cache:k`],
+    )
   })
 
-  afterEach(async () => {
+  itDisposable('空串和空格分别只清理自己的缓存（仅可销毁测试库）', async () => {
+    const empty = `:cache:${testPrefix}`
+    const space = ` :cache:${testPrefix}`
+    const lock = `:lock:${testPrefix}`
+    await checkClearScope('', [empty], [space, lock])
+    await checkClearScope(' ', [space], [empty, lock])
+  })
+
+  it('命名空间包含用途分隔符时不会与业务键冲突', async () => {
+    const base = new Cache({ adapter: client, namespace })
+    const nested = new Cache({
+      adapter: client,
+      namespace: `${namespace}:cache:sub`,
+    })
+    const literal = new Cache({
+      adapter: client,
+      namespace: `${namespace}%3Acache%3Asub`,
+    })
     try {
-      await client.clear('')
+      await base.set('sub:cache:key', 'base')
+      await nested.set('key', 'nested')
+      await literal.set('key', 'literal')
+      await base.clear()
+      expect(await base.get('sub:cache:key')).toBeUndefined()
+      expect(await nested.get<string>('key')).toBe('nested')
+      await nested.clear()
+      expect(await nested.get('key')).toBeUndefined()
+      expect(await literal.get<string>('key')).toBe('literal')
     } finally {
-      await client.close()
+      await nested.del('key')
+      await literal.del('key')
     }
-  })
-
-  it("clear('') 可以清空全部数据", async () => {
-    const keyA = `${testPrefix}:full:name`
-    const keyB = `${testPrefix}:full:user:age`
-    await client.set(keyA, 'tom')
-    await client.set(keyB, '18')
-
-    await client.clear('')
-
-    expect(await client.get(keyA)).toBeUndefined()
-    expect(await client.get(keyB)).toBeUndefined()
   })
 })
 

@@ -45,8 +45,8 @@ export abstract class CacheAdapter {
   abstract expire(key: string, expireSeconds: number): Promise<void>
 
   /**
-   * 清除缓存，通常用于测试环境，生产环境慎用
-   * @param namespace 命名空间，清除以该命名空间为前缀的所有缓存
+   * 仅清除指定命名空间的缓存数据，不修改业务锁和加载锁
+   * @param namespace 原始命名空间，空串和空白均按原值匹配
    */
   abstract clear(namespace: string): Promise<void>
 
@@ -93,8 +93,8 @@ export type CacheMultiLevelOpts = {
 export type CacheBaseOpts = {
   /**
    * 缓存命名空间，默认 'cache'
-   * 当redisUrl存在时生效，主要用于区分不同应用或模块的缓存，避免键冲突
-   * 实际使用时会在键前加上namespace作为前缀，如 'cache:key1'
+   * 物理键为「转义后的命名空间:用途:键」，用途为 cache（缓存）、lock（业务锁）或 load（加载锁）。
+   * 例如默认缓存键为 cache:cache:key1，命名空间为 app 时业务锁键为 app:lock:key1。
    * @default 'cache'
    */
   namespace: string

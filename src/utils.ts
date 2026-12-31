@@ -1,5 +1,9 @@
 import type { TtlValue } from './types'
 
+/** 转义命名空间中的分隔符，避免与用途段或已转义的字面量冲突。 */
+export const encodeNamespace = (namespace: string): string =>
+  namespace.replaceAll('%', '%25').replaceAll(':', '%3A')
+
 /**
  * 暂停指定时间（毫秒）
  * @param ms 暂停的时间，单位为毫秒

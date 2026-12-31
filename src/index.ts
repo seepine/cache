@@ -7,12 +7,18 @@ import type {
   CacheOptions,
   TtlValue,
 } from './types'
-import { genRandomInteger, parseTtlSecond, sleep } from './utils'
+import {
+  encodeNamespace,
+  genRandomInteger,
+  parseTtlSecond,
+  sleep,
+} from './utils'
 export * from './types'
 export type GloalKeys = string
 
 export class Cache<Keys = GloalKeys> {
   private options: CacheOptions
+  private readonly encodedNamespace: string
   private asyncLock: AsyncLock
   private isMemoryMode: boolean
   private memoryCache: LRUCache<string, any> | undefined
@@ -28,6 +34,7 @@ export class Cache<Keys = GloalKeys> {
       lockAcquireIntervalMs: opts?.lockAcquireIntervalMs ?? 100,
       lockWatchDogSeconds: opts?.lockWatchDogSeconds ?? 20,
     }
+    this.encodedNamespace = encodeNamespace(this.options.namespace)
     this.asyncLock = new AsyncLock({
       maxPending: 999999,
     })
@@ -41,6 +48,11 @@ export class Cache<Keys = GloalKeys> {
     }
   }
 
+  /** 用途段独立于命名空间和业务键，避免不同类型的键互相覆盖。 */
+  private buildKey(purpose: 'cache' | 'lock' | 'load', key: Keys): string {
+    return `${this.encodedNamespace}:${purpose}:${key}`
+  }
+
   /**
    * 设置缓存
    * @param key 缓存键
@@ -50,7 +62,7 @@ export class Cache<Keys = GloalKeys> {
    */
   async set<T>(key: Keys, value: T, ttl?: TtlValue): Promise<this> {
     const ttlSecond = parseTtlSecond(ttl)
-    const k = `${this.options.namespace}:cache:${key}`
+    const k = this.buildKey('cache', key)
     if (this.isMemoryMode) {
       this.memoryCache?.set(k, value, {
         ttl: ttlSecond * 1000, // LRUCache的ttl单位是毫秒，而parseTtlSecond返回的是秒，所以需要转换
@@ -72,7 +84,7 @@ export class Cache<Keys = GloalKeys> {
    * @returns 缓存值或undefined
    */
   async get<T>(key: Keys): Promise<T | undefined> {
-    const k = `${this.options.namespace}:cache:${key}`
+    const k = this.buildKey('cache', key)
     if (this.isMemoryMode) {
       return this.memoryCache?.get(k)
     }
@@ -96,7 +108,7 @@ export class Cache<Keys = GloalKeys> {
    * @param key 缓存键
    */
   async del(key: Keys): Promise<void> {
-    const k = `${this.options.namespace}:cache:${key}`
+    const k = this.buildKey('cache', key)
     if (this.isMemoryMode) {
       this.memoryCache?.delete(k)
       return
@@ -124,7 +136,7 @@ export class Cache<Keys = GloalKeys> {
     if (cached !== undefined) {
       return cached
     }
-    return this.lock(key, async () => {
+    return this.withLock('load', key, async () => {
       const existing = await this.get<T>(key)
       if (existing !== undefined) {
         return existing
@@ -136,8 +148,9 @@ export class Cache<Keys = GloalKeys> {
       return result
     })
   }
+
   /**
-   * 清空缓存
+   * 仅清空当前命名空间的缓存，保留业务锁和加载锁
    */
   async clear(): Promise<void> {
     if (this.isMemoryMode) {
@@ -162,7 +175,17 @@ export class Cache<Keys = GloalKeys> {
     fn: () => Promise<T> | T,
     timeoutSeconds?: number,
   ): Promise<T> {
-    const lockKey = `${this.options.namespace}:lock:${key}`
+    return this.withLock('lock', key, fn, timeoutSeconds)
+  }
+
+  /** 同一业务键的业务锁与加载锁独立排队，共用获取、续约和释放逻辑。 */
+  private async withLock<T>(
+    purpose: 'lock' | 'load',
+    key: Keys,
+    fn: () => Promise<T> | T,
+    timeoutSeconds?: number,
+  ): Promise<T> {
+    const lockKey = this.buildKey(purpose, key)
     const timeout = timeoutSeconds ?? this.options.lockTimeoutSeconds
 
     if (timeout < 0) {

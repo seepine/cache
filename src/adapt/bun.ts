@@ -1,5 +1,6 @@
 import { RedisClient, type RedisOptions } from 'bun'
 import { CacheAdapter } from '../types'
+import { encodeNamespace } from '../utils'
 export type { RedisOptions } from 'bun'
 
 export class BunRedisAdapter implements CacheAdapter {
@@ -80,9 +81,9 @@ export class BunRedisAdapter implements CacheAdapter {
   }
 
   async clear(namespace: string): Promise<void> {
-    const trimmedNamespace = namespace.trim()
-    const pattern = trimmedNamespace.length > 0 ? `${trimmedNamespace}:*` : '*'
-    const keys = await this.client.keys(pattern)
+    // Redis 的 KEYS 使用 glob 匹配，命名空间中的特殊字符必须按字面量处理。
+    const literal = encodeNamespace(namespace).replace(/[\\*?[\]]/g, '\\$&')
+    const keys = await this.client.keys(`${literal}:cache:*`)
     if (keys.length > 0) {
       await this.client.del(...keys)
     }

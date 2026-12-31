@@ -10,6 +10,7 @@ import {
   writeFile,
 } from 'fs/promises'
 import { join } from 'path'
+import { Cache } from '../index'
 import { FileAdapter } from './file'
 
 describe('FileAdapter（基础功能）', () => {
@@ -242,22 +243,77 @@ describe('FileAdapter（基础功能）', () => {
     await expect(client.expire('k', -1)).rejects.toThrow('expire cache failed')
   })
 
-  it('clear 会忽略 namespace 并清空整个目录', async () => {
-    await client.set('user:name', 'tom')
-    await client.set('order:id', '1001')
-    await writeRaw(join(dir, 'not-cache'), 'junk')
-    await mkdir(join(dir, 'nested'))
-    await writeRaw(join(dir, 'nested', 'file'), 'junk')
+  it('clear 只清理目标缓存文件，保留其他命名空间、旧文件和无关文件', async () => {
+    const cache = new Cache({ adapter: client, namespace: 'app' })
+    const other = new Cache({ adapter: client, namespace: 'app:cache:sub' })
+    await cache.set('sub:cache:key', 'a')
+    await other.set('key', 'b')
+    await client.set('legacy', '旧数据')
+    const cacheDir = join(dir, digest('app'), 'cache')
+    await writeRaw(join(cacheDir, 'notes_meta'), '保留')
+    await mkdir(join(cacheDir, 'nested'))
+    await writeRaw(join(cacheDir, 'nested', 'file'), '保留')
 
-    await client.clear('user')
+    await cache.clear()
 
-    expect(await readdir(dir)).toEqual([])
+    expect(await cache.get('sub:cache:key')).toBeUndefined()
+    expect(await other.get('key')).toBe('b')
+    expect(await client.get('legacy')).toBe('旧数据')
+    expect((await readdir(cacheDir)).sort()).toEqual(['nested', 'notes_meta'])
+    expect(await readFile(join(cacheDir, 'nested', 'file'), 'utf8')).toBe(
+      '保留',
+    )
   })
 
-  it('clear 会等待正在进行的写入后再删除目录', async () => {
+  it('clear 不改变业务锁和加载锁的持有者及到期时间，仍可续约和释放', async () => {
+    const cache = new Cache({
+      adapter: client,
+      namespace: 'app',
+      lockTimeoutSeconds: 0.5,
+      lockAcquireIntervalMs: 5,
+    })
+    const locks = ['app:lock:k', 'app:load:k']
+    const lockDir = join(dir, digest('app'), 'locks')
+    const readMeta = async (key: string) => {
+      const { meta } = cacheFilePaths(lockDir, key)
+      return JSON.parse(await readFile(meta, 'utf8'))
+    }
+
+    await cache.lock('k', async () => {
+      const value = await cache.getOrSet('k', async () => {
+        await cache.set('other', '清除')
+        const before = []
+        for (const key of locks) {
+          const owner = await client.get(key)
+          const meta = await readMeta(key)
+          before.push({ key, owner, meta })
+        }
+
+        await cache.clear()
+        expect(await cache.get('other')).toBeUndefined()
+        for (const { key, owner, meta } of before) {
+          expect(await client.get(key)).toBe(owner)
+          expect(await readMeta(key)).toEqual(meta)
+          await expect(client.setnx(key, '抢占')).rejects.toThrow(
+            'setnx cache failed',
+          )
+          await client.expire(key, 90)
+          expect((await readMeta(key)).expireAt).toBeGreaterThan(meta.expireAt)
+        }
+        return 'ok'
+      })
+      expect(value).toBe('ok')
+      expect(await cache.getOrSet('k', () => '未命中')).toBe('ok')
+      expect(await client.get('app:load:k')).toBeUndefined()
+      expect(await client.get('app:lock:k')).toBeDefined()
+    })
+    expect(await client.get('app:lock:k')).toBeUndefined()
+  })
+
+  it('clear 会等待正在进行的写入后再清理缓存', async () => {
     const delayedBlob = createDelayedBlob()
 
-    const setting = client.set('delayed-clear', delayedBlob.blob)
+    const setting = client.set(':cache:delayed-clear', delayedBlob.blob)
     await delayedBlob.started
     const clearing = client.clear('')
     await new Promise((resolve) => setTimeout(resolve, 10))
@@ -265,17 +321,18 @@ describe('FileAdapter（基础功能）', () => {
 
     await setting
     await clearing
-    expect(await readdir(dir)).toEqual([])
+    expect(await client.get(':cache:delayed-clear')).toBeUndefined()
   })
 
-  it('clear 重建目录后可以继续写入缓存', async () => {
-    await client.set('before-clear', 'value')
-
-    await client.clear('')
-    await client.set('after-clear', 'value')
-
-    expect(await client.get('after-clear')).toBe('value')
-    expect(await readdir(dir)).toHaveLength(2)
+  it('空白命名空间按原值清理，清理前后都可以写入缓存', async () => {
+    await client.clear(' ')
+    await client.set(':cache:key', '空串')
+    await client.set(' :cache:key', '空格')
+    await client.clear(' ')
+    expect(await client.get(' :cache:key')).toBeUndefined()
+    expect(await client.get(':cache:key')).toBe('空串')
+    await client.set(' :cache:key', '新值')
+    expect(await client.get(' :cache:key')).toBe('新值')
   })
 
   it('close 可以正常调用', async () => {
@@ -292,8 +349,11 @@ describe('FileAdapter（基础功能）', () => {
   })
 })
 
+const digest = (key: string): string =>
+  createHash('sha256').update(key).digest('hex')
+
 const cacheFilePaths = (dir: string, key: string) => {
-  const keyHash = createHash('sha256').update(key, 'utf-8').digest('hex')
+  const keyHash = digest(key)
   const metaName = `${keyHash}_meta`
   const dataName = `${keyHash}_data`
   return {

@@ -5,21 +5,22 @@
  * 但 read-modify-write 类的操作（如 expire）通过 tmp+rename 实现原子替换，
  * 不保证多个 FileAdapter 实例或多进程对同一 dir 的强一致性。
  * 如需跨进程强一致，请使用 Redis 适配器。
- * clear 会清空整个 dir，该目录不应存放非缓存数据。
+ * clear 仅删除当前命名空间缓存目录下的缓存文件，不清理锁及旧版扁平文件。
  */
 import AsyncLock from 'async-lock'
 import { createHash } from 'crypto'
 import {
   access,
   mkdir,
+  readdir,
   readFile,
   rename,
-  rm,
   unlink,
   writeFile,
 } from 'fs/promises'
-import type { CacheAdapter } from '../types'
 import { join } from 'path'
+import type { CacheAdapter } from '../types'
+import { encodeNamespace } from '../utils'
 
 /** 安全序列化，避免错误信息中的值含循环引用或 BigInt 时再次抛错 */
 const safeStringify = (value: unknown): string => {
@@ -71,13 +72,26 @@ const parseMeta = (raw: Buffer): MetaPayload | undefined => {
   }
 }
 
-const META_SUFFIX = '_meta'
-const DATA_SUFFIX = '_data'
+type FilePaths = { dir: string; meta: string; data: string }
+
+const digest = (value: string): string => {
+  return createHash('sha256').update(value).digest('hex')
+}
 
 const isBinary = (value: unknown): value is BinaryValue =>
   value instanceof ArrayBuffer ||
   ArrayBuffer.isView(value) ||
   (typeof Blob !== 'undefined' && value instanceof Blob)
+
+/** 普通写入和条件写入使用相同的过期时间及类型规则。 */
+const createMeta = (value: unknown, expireSeconds = 0): MetaPayload => {
+  const time = Date.now()
+  return {
+    time,
+    expireAt: expireSeconds > 0 ? time + expireSeconds * 1000 : 0,
+    type: isBinary(value) ? 'binary' : 'json',
+  }
+}
 
 /** 将缓存值序列化为 data 文件内容 */
 const serialize = async (data: unknown, type: DataType): Promise<Buffer> => {
@@ -129,93 +143,73 @@ const unlinkSafe = async (fp: string): Promise<void> => {
 
 export class FileAdapter implements CacheAdapter {
   dir: string
-  private ensureDirPromise: Promise<void> | null = null
   private operationLock = new AsyncLock({ maxPending: 999999 })
 
   constructor(dir: string) {
     this.dir = dir
   }
 
-  private async ensureDir(): Promise<void> {
-    if (!this.ensureDirPromise) {
-      this.ensureDirPromise = mkdir(this.dir, { recursive: true }).then(
-        () => undefined,
-      )
+  /** 未带用途前缀的普通键沿用扁平路径，不参与命名空间清理。 */
+  private filePaths(key: string): FilePaths {
+    const match = /^([^:]*):(cache|lock|load):/.exec(key)
+    let dir = this.dir
+    if (match) {
+      const group = match[2] === 'cache' ? 'cache' : 'locks'
+      dir = join(dir, digest(match[1]!), group)
     }
-    await this.ensureDirPromise
-  }
-
-  private filePath(key: string): string {
-    const keyHash = createHash('sha256').update(key, 'utf-8').digest('hex')
-    return join(this.dir, keyHash)
-  }
-
-  private metaPath(key: string): string {
-    return `${this.filePath(key)}${META_SUFFIX}`
-  }
-
-  private dataPath(key: string): string {
-    return `${this.filePath(key)}${DATA_SUFFIX}`
+    const base = join(dir, digest(key))
+    return { dir, meta: `${base}_meta`, data: `${base}_data` }
   }
 
   private runExclusive<T>(operation: () => Promise<T>): Promise<T> {
     return this.operationLock.acquire('file-adapter', operation)
   }
 
-  private async deletePair(key: string): Promise<void> {
-    await Promise.all([
-      unlinkSafe(this.metaPath(key)),
-      unlinkSafe(this.dataPath(key)),
-    ])
+  private async deletePair(paths: FilePaths): Promise<void> {
+    await Promise.all([unlinkSafe(paths.meta), unlinkSafe(paths.data)])
   }
 
-  private async writePair(
-    key: string,
-    meta: MetaPayload,
-    dataPayload: Buffer,
-  ): Promise<void> {
-    await Promise.all([
-      writeFile(this.metaPath(key), JSON.stringify(meta), 'utf-8'),
-      writeFile(this.dataPath(key), dataPayload),
-    ])
+  /** 清理损坏或过期的文件对，仅返回有效元数据。 */
+  private async readValidMeta(
+    paths: FilePaths,
+  ): Promise<MetaPayload | undefined> {
+    const raw = await readFileSafe(paths.meta)
+    if (!raw) {
+      return undefined
+    }
+    const meta = parseMeta(raw)
+    if (!meta || (meta.expireAt > 0 && Date.now() >= meta.expireAt)) {
+      await this.deletePair(paths)
+      return undefined
+    }
+    return meta
   }
 
   async set<T>(key: string, value: T, expireSeconds = 0): Promise<void> {
     await this.runExclusive(async () => {
-      await this.ensureDir()
-      const type: DataType = isBinary(value) ? 'binary' : 'json'
-      const expireAt = expireSeconds > 0 ? Date.now() + expireSeconds * 1000 : 0
-      const meta: MetaPayload = { time: Date.now(), expireAt, type }
-      const dataPayload = await serialize(value, type)
-      await this.writePair(key, meta, dataPayload)
+      const paths = this.filePaths(key)
+      await mkdir(paths.dir, { recursive: true })
+      const meta = createMeta(value, expireSeconds)
+      const dataPayload = await serialize(value, meta.type)
+      await Promise.all([
+        writeFile(paths.meta, JSON.stringify(meta), 'utf-8'),
+        writeFile(paths.data, dataPayload),
+      ])
     })
   }
 
   async setnx<T>(key: string, value: T, expireSeconds?: number): Promise<void> {
     await this.runExclusive(async () => {
-      await this.ensureDir()
-      const metaFp = this.metaPath(key)
-      const dataFp = this.dataPath(key)
-      const type: DataType = isBinary(value) ? 'binary' : 'json'
-      const expireAt =
-        expireSeconds !== undefined && expireSeconds > 0
-          ? Date.now() + expireSeconds * 1000
-          : 0
-      const meta: MetaPayload = { time: Date.now(), expireAt, type }
-      const existingMetaRaw = await readFileSafe(metaFp)
-      if (existingMetaRaw) {
-        const existingMeta = parseMeta(existingMetaRaw)
-        const isExpired =
-          existingMeta !== undefined &&
-          existingMeta.expireAt > 0 &&
-          Date.now() >= existingMeta.expireAt
-        if (!existingMeta || isExpired || !(await fileExists(dataFp))) {
-          await this.deletePair(key)
-        }
+      const paths = this.filePaths(key)
+      await mkdir(paths.dir, { recursive: true })
+      const meta = createMeta(value, expireSeconds)
+      const existing = await this.readValidMeta(paths)
+      if (existing && !(await fileExists(paths.data))) {
+        await this.deletePair(paths)
       }
       // meta 文件已存在时不创建 data 文件，避免覆盖现有缓存数据
       try {
-        await writeFile(metaFp, JSON.stringify(meta), {
+        await writeFile(paths.meta, JSON.stringify(meta), {
           encoding: 'utf-8',
           flag: 'wx',
         })
@@ -229,11 +223,11 @@ export class FileAdapter implements CacheAdapter {
         throw e
       }
       try {
-        const dataPayload = await serialize(value, type)
-        await writeFile(dataFp, dataPayload)
+        const dataPayload = await serialize(value, meta.type)
+        await writeFile(paths.data, dataPayload)
       } catch (e) {
         // 写入失败回滚 meta，避免遗留空 meta 但无 data 的脏键
-        await unlinkSafe(metaFp)
+        await unlinkSafe(paths.meta)
         throw e
       }
     })
@@ -241,21 +235,15 @@ export class FileAdapter implements CacheAdapter {
 
   async get<T>(key: string): Promise<T | undefined> {
     return this.runExclusive(async () => {
-      const metaRaw = await readFileSafe(this.metaPath(key))
-      if (!metaRaw) return undefined
-      const meta = parseMeta(metaRaw)
+      const paths = this.filePaths(key)
+      const meta = await this.readValidMeta(paths)
       if (!meta) {
-        await this.deletePair(key)
-        return undefined
-      }
-      if (meta.expireAt > 0 && Date.now() >= meta.expireAt) {
-        await this.deletePair(key)
         return undefined
       }
       // meta 与 data 必须成对存在，缺失视为缓存未命中并清理
-      const dataBuf = await readFileSafe(this.dataPath(key))
+      const dataBuf = await readFileSafe(paths.data)
       if (!dataBuf) {
-        await this.deletePair(key)
+        await this.deletePair(paths)
         return undefined
       }
       if (meta.type === 'binary') {
@@ -268,14 +256,14 @@ export class FileAdapter implements CacheAdapter {
         const parsed = JSON.parse(dataBuf.toString('utf-8')) as { data: T }
         return parsed.data
       } catch {
-        await this.deletePair(key)
+        await this.deletePair(paths)
         return undefined
       }
     })
   }
 
   async del(key: string): Promise<void> {
-    await this.runExclusive(() => this.deletePair(key))
+    await this.runExclusive(() => this.deletePair(this.filePaths(key)))
   }
 
   async expire(key: string, expireSeconds: number): Promise<void> {
@@ -285,7 +273,7 @@ export class FileAdapter implements CacheAdapter {
       )
     }
     await this.runExclusive(async () => {
-      const metaFp = this.metaPath(key)
+      const metaFp = this.filePaths(key).meta
       const metaRaw = await readFileSafe(metaFp)
       if (!metaRaw) return
       const meta = parseMeta(metaRaw)
@@ -302,11 +290,23 @@ export class FileAdapter implements CacheAdapter {
     })
   }
 
-  async clear(_namespace: string): Promise<void> {
+  async clear(namespace: string): Promise<void> {
     await this.runExclusive(async () => {
-      await rm(this.dir, { recursive: true, force: true })
-      this.ensureDirPromise = null
-      await this.ensureDir()
+      const dir = join(this.dir, digest(encodeNamespace(namespace)), 'cache')
+      let entries
+      try {
+        entries = await readdir(dir, { withFileTypes: true })
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
+          return
+        }
+        throw e
+      }
+      for (const entry of entries) {
+        if (entry.isFile() && /^[a-f0-9]{64}_(meta|data)$/.test(entry.name)) {
+          await unlinkSafe(join(dir, entry.name))
+        }
+      }
     })
   }
 

@@ -1,9 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { Cache } from '.'
 import type { CacheAdapter } from '.'
+import { encodeNamespace, sleep } from './utils'
 import { LRUCache } from 'lru-cache'
-
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 class CustomClient implements CacheAdapter {
   protected store = new LRUCache<string, any>({ max: 999999 })
@@ -41,8 +40,13 @@ class CustomClient implements CacheAdapter {
     })
   }
 
-  async clear(_namespace: string) {
-    this.store.clear()
+  async clear(namespace: string) {
+    const prefix = `${encodeNamespace(namespace)}:cache:`
+    for (const key of [...this.store.keys()]) {
+      if (key.startsWith(prefix)) {
+        this.store.delete(key)
+      }
+    }
   }
 
   async close() {}
@@ -89,11 +93,12 @@ describe('Cache（adapter 模式）', () => {
     cache = new Cache({ adapter: client, namespace: 'app' })
 
     await cache.set('name', 'tom')
-    await client.set('other:name', 'jack')
+    await client.set('other:cache:name', 'jack')
 
     await cache.clear()
 
     expect(await cache.get('name')).toBeUndefined()
+    expect(await client.get('other:cache:name')).toBe('jack')
   })
 
   it('multiLevel 开启时，del 后缓存会失效', async () => {
@@ -164,6 +169,35 @@ describe('Cache.lock（adapter 模式）', () => {
   afterEach(async () => {
     await cache.clear()
     await cache.close()
+  })
+
+  it('clear 后其他实例仍须等待同键业务锁释放和加载完成', async () => {
+    const options = {
+      adapter: client,
+      lockAcquireIntervalMs: 5,
+      lockTimeoutSeconds: 0.5,
+    }
+    cache = new Cache(options)
+    const other = new Cache(options)
+    const events: string[] = []
+    let waitingLock!: Promise<void>
+    let waitingLoad!: Promise<string>
+    await cache.lock('k', async () => {
+      await cache.getOrSet('k', async () => {
+        await cache.clear()
+        waitingLock = other.lock('k', () => {
+          events.push('下一位')
+        })
+        waitingLoad = other.getOrSet('k', () => '重复加载')
+        await sleep(20)
+        events.push('加载完成')
+        return 'ok'
+      })
+      events.push('业务完成')
+    })
+    await waitingLock
+    expect(await waitingLoad).toBe('ok')
+    expect(events).toEqual(['加载完成', '业务完成', '下一位'])
   })
 
   it('拿到锁后执行函数，并在结束时释放锁', async () => {

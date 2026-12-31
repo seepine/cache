@@ -114,6 +114,27 @@ describe('Cache.lock（无 adapter）', () => {
     await cache.close()
   })
 
+  it('业务锁内同键加载和命中不阻塞，清空缓存后排队任务仍互斥', async () => {
+    cache = new Cache({ lockTimeoutSeconds: 0.5 })
+    const events: string[] = []
+    const first = cache.lock('user:1', async () => {
+      events.push('开始')
+      const load = () =>
+        cache.getOrSet('user:1', async () => {
+          events.push('加载')
+          await cache.clear()
+          return 'ok'
+        })
+      expect(await Promise.all([load(), load()])).toEqual(['ok', 'ok'])
+      expect(await cache.getOrSet('user:1', () => '未命中')).toBe('ok')
+      events.push('结束')
+    })
+    const second = cache.lock('user:1', () => events.push('下一位'))
+
+    await Promise.all([first, second])
+    expect(events).toEqual(['开始', '加载', '结束', '下一位'])
+  })
+
   it('同一个 key 会串行执行', async () => {
     let running = 0
     let maxRunning = 0
