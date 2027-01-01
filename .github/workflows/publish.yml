@@ -1,5 +1,14 @@
-# 配置
-#   密钥 NPM_TOKEN
+# 使用 npm Trusted Publishing（OIDC），无需 NPM_TOKEN 密钥
+#
+# Trusted Publisher
+#   Publisher: GitHub Actions
+#   Label: 可留空
+#   Organization or user / Repository: seepine/cache
+#   Workflow filename: publish.yml
+#   Environment name: 留空（本 workflow 未使用 environment）
+#   Allowed actions: 勾选 Allow npm publish
+#
+# 配置后打 v* 标签即自动发布。
 
 name: Publish
 
@@ -11,6 +20,9 @@ on:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    permissions:
+      id-token: write # 换取 OIDC 令牌，用于 Trusted Publishing 与自动 provenance
+      contents: read
     services:
       redis:
         image: redis:7-alpine
@@ -23,15 +35,16 @@ jobs:
           --health-retries 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
-          node-version: 22
-          cache: 'npm'
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org' # OIDC 流程需要
+          package-manager-cache: false # 发布构建禁用缓存
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -50,15 +63,12 @@ jobs:
 
       - name: Test Bun Adapter
         run: bun test src/adapt/bun.test.ts
+        env:
+          CACHE_TEST_REDIS_URL: redis://127.0.0.1:6379
+          CACHE_TEST_REDIS_ALLOW_CLEAR_ALL: '1'
 
       - name: Build
         run: npm run build
-
-      - name: Authenticate with Registry
-        run: |
-          echo "//registry.npmjs.org/:_authToken=${{ secrets.NPM_TOKEN }}" > ./.npmrc
-          echo "git-checks=false" >> ./.npmrc
-          npm whoami
 
       - name: Publish to npm
         run: npm publish
