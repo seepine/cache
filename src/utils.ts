@@ -4,52 +4,45 @@ import type { TtlValue } from './types'
 export const encodeNamespace = (namespace: string): string =>
   namespace.replaceAll('%', '%25').replaceAll(':', '%3A')
 
-/**
- * 暂停指定时间（毫秒）
- * @param ms 暂停的时间，单位为毫秒
- * @returns 一个Promise，在指定时间后解析
- */
+/** 暂停指定时间（毫秒）。 */
 export const sleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms))
 
-/**
- * 生成指定范围内的随机整数
- * @param min 最小值
- * @param max 最大值
- * @returns 随机整数
- */
+/** 生成闭区间内的随机整数。 */
 export const genRandomInteger = (min: number, max: number): number =>
   Math.floor(Math.random() * (max - min + 1)) + min
 
-/**
- * 解析TTL值，将字符串格式的TTL转换为秒数
- * @param ttl TTL值，可以是数字（秒）或字符串格式（如 '10s', '5m' 等）
- * @returns TTL的秒数
- */
-export const parseTtlSecond = (ttl?: TtlValue): number => {
-  if (ttl === undefined) return 0
-  if (typeof ttl === 'number') {
-    if (!Number.isFinite(ttl) || ttl < 0) {
-      throw new Error(`invalid ttl value: ${ttl}`)
-    }
-    return ttl
+const unitSeconds = { y: 31536000, d: 86400, h: 3600, m: 60, s: 1 }
+
+/** Cache 和直接调用的 Adapter 都只接受非负整数秒。 */
+export const validateTtlSeconds = (seconds: number): number => {
+  if (
+    !Number.isInteger(seconds) ||
+    seconds < 0 ||
+    seconds * 1000 > Number.MAX_SAFE_INTEGER
+  ) {
+    throw new RangeError(`invalid ttl value: ${seconds}`)
   }
+  return seconds
+}
 
-  const match = ttl.match(/^(\d+)([ydhms])$/)
+/** 将带单位的整数简写换算成秒，省略时不过期。 */
+export const parseTtlSecond = (ttl: TtlValue = 0): number => {
+  if (typeof ttl === 'number') return validateTtlSeconds(ttl)
+
+  const match = /^(\d+)([ydhms])$/.exec(ttl)
   if (!match) throw new Error(`invalid ttl format: ${ttl}`)
+  const unit = match[2] as keyof typeof unitSeconds
+  return validateTtlSeconds(Number(match[1]) * unitSeconds[unit])
+}
 
-  const value = Number(match[1])
-  switch (match[2]) {
-    case 'y':
-      return value * 365 * 24 * 60 * 60
-    case 'd':
-      return value * 24 * 60 * 60
-    case 'h':
-      return value * 60 * 60
-    case 'm':
-      return value * 60
-    default:
-      // default second
-      return value
+/** 避免把不支持的二进制输入当作普通 JSON 写入。 */
+export const assertCacheInput = (value: unknown): void => {
+  if (
+    ArrayBuffer.isView(value) ||
+    value instanceof Blob ||
+    value instanceof SharedArrayBuffer
+  ) {
+    throw new TypeError('二进制缓存值只支持 ArrayBuffer')
   }
 }

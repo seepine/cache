@@ -1,74 +1,63 @@
+/** 普通值保持原类型；二进制值只接受 ArrayBuffer。 */
+export type CacheInput<T> = Exclude<
+  T,
+  ArrayBufferView | Blob | SharedArrayBuffer
+>
+
 /**
  * @author seepine
- * @description 定义缓存客户端接口和相关类型
+ * @description 缓存适配器；键包含已转义的命名空间和用途，clear 则接收原始命名空间。
  */
 export abstract class CacheAdapter {
-  /**
-   * 设置缓存
-   * @param key 缓存键
-   * @param value 缓存值
-   * @param expireSeconds 过期时间，单位秒
-   */
-  abstract set<T>(key: string, value: T, expireSeconds?: number): Promise<void>
-
-  /**
-   * 设置缓存，如果键不存在则设置成功，存在则不做任何操作
-   * @param key 缓存键
-   * @param value 缓存值
-   * @param expireSeconds 过期时间，单位秒
-   * @remarks 当键已存在时必须 reject 一个 Error，供上层 Cache.lock 等场景做重试判断
-   */
-  abstract setnx<T>(
+  /** 写入缓存，过期时间为非负整数秒，省略或为 0 时不过期。 */
+  abstract set<T>(
     key: string,
-    value: T,
+    value: CacheInput<T>,
     expireSeconds?: number,
   ): Promise<void>
 
-  /**
-   * 获取缓存值
-   * @param key 缓存键
-   * @returns 缓存值或undefined
-   */
+  /** 获取锁后执行回调，按配置等待、续约，并在回调结束后释放。 */
+  abstract lock<T>(
+    key: string,
+    fn: () => Promise<T> | T,
+    options: CacheLockOptions,
+  ): Promise<T>
+
+  /** 读取缓存，未命中时返回 undefined。 */
   abstract get<T>(key: string): Promise<T | undefined>
 
-  /**
-   * 删除缓存
-   * @param key 缓存键
-   */
+  /** 删除指定键。 */
   abstract del(key: string): Promise<void>
 
-  /**
-   * 设置缓存过期时间
-   * @param key 缓存键
-   * @param expireSeconds 过期时间，单位秒
-   */
+  /** 修改未过期条目的剩余时间，单位为整数秒，0 表示立即删除。 */
   abstract expire(key: string, expireSeconds: number): Promise<void>
 
-  /**
-   * 仅清除指定命名空间的缓存数据，不修改业务锁和加载锁
-   * @param namespace 原始命名空间，空串和空白均按原值匹配
-   */
+  /** 仅清理指定命名空间的缓存，空串和空白按原值匹配，保留业务锁和加载锁。 */
   abstract clear(namespace: string): Promise<void>
 
-  /**
-   * 关闭缓存连接，通常用于测试环境，生产环境慎用
-   */
+  /** 关闭缓存连接，建议在应用退出时调用。 */
   abstract close(): Promise<void>
+}
+
+export type CacheLockOptions = {
+  timeoutSeconds: number
+  acquireIntervalMs: number
+  watchDogSeconds: number
 }
 
 export type CacheLockOpts = {
   /**
-   * 分布式锁的默认超时时间，单位秒，默认0秒，表示无限等待
+   * 获取锁的等待时间（秒），0 表示无限等待。
    * @default 0
    */
   lockTimeoutSeconds: number
   /**
-   * 尝试获取锁的时间间隔，单位毫秒，默认100毫秒
+   * 分布式锁重试间隔（毫秒）。
    * @default 100
    */
   lockAcquireIntervalMs: number
   /**
-   * 看门狗间隔时间，单位秒，默认20秒
+   * 看门狗续约间隔（秒）。
    * @default 20
    */
   lockWatchDogSeconds: number
@@ -76,25 +65,25 @@ export type CacheLockOpts = {
 
 export type CacheMultiLevelOpts = {
   /**
-   * 是否启用多级缓存，默认false
-   * 启用后会在内存中使用LRUCache作为一级缓存，Redis作为二级缓存，读取时先从一级缓存读取，未命中再从二级缓存读取，写入时同时写入一级和二级缓存
-   * 适用于读多写少的场景，可以减少Redis访问，提高性能，但可能存在数据不一致的问题（如过期时间不同步）
+   * 在 Adapter 前加一层短期 LRU，读未命中时回填，写入时更新两层。
    * @default false
    */
   multiLevelEnabled: boolean
   /**
-   * 多级缓存中内存缓存的TTL，单位毫秒，默认1000ms
-   * TTL过大可能存在数据不一致问题，TTL过小可能无法发挥多级缓存的效果，建议根据实际场景调整
-   * @default 1000
+   * 一级缓存最大条目数。
+   * @default 999
+   */
+  multiLevelMaxEntries: number
+  /**
+   * 一级缓存 TTL（毫秒）。
+   * @default 5000
    */
   multiLevelTtl: number
 }
 
 export type CacheBaseOpts = {
   /**
-   * 缓存命名空间，默认 'cache'
    * 物理键为「转义后的命名空间:用途:键」，用途为 cache（缓存）、lock（业务锁）或 load（加载锁）。
-   * 例如默认缓存键为 cache:cache:key1，命名空间为 app 时业务锁键为 app:lock:key1。
    * @default 'cache'
    */
   namespace: string
@@ -102,15 +91,11 @@ export type CacheBaseOpts = {
 
 export type CacheOptions = CacheBaseOpts & CacheLockOpts & CacheMultiLevelOpts
 
-export type CacheConstructorOpts = Partial<CacheBaseOpts & CacheLockOpts> &
-  (
-    | {
-        adapter?: CacheAdapter
-        multiLevelEnabled?: never
-        multiLevelTtl?: never
-      }
-    | ({ adapter: CacheAdapter } & Partial<CacheMultiLevelOpts>)
-  )
+export type CacheConstructorOpts = Partial<CacheOptions> & {
+  adapter?: CacheAdapter
+}
 
 type Unit = 'y' | 'd' | 'h' | 'm' | 's'
-export type TtlValue = `${number}${Unit}` | number
+
+/** 业务 TTL：非负整数秒，或带单位的整数简写，如 '1h'。 */
+export type TtlValue = number | `${bigint}${Unit}`

@@ -1,75 +1,17 @@
-/**
- * 基于本地文件系统的缓存适配器
- *
- * 注意：本适配器基于文件系统 IO 实现，单实例内串行安全，
- * 但 read-modify-write 类的操作（如 expire）通过 tmp+rename 实现原子替换，
- * 不保证多个 FileAdapter 实例或多进程对同一 dir 的强一致性。
- * 如需跨进程强一致，请使用 Redis 适配器。
- * clear 仅删除当前命名空间缓存目录下的缓存文件，不清理锁及旧版扁平文件。
- */
-import AsyncLock from 'async-lock'
-import { createHash } from 'crypto'
-import {
-  access,
-  mkdir,
-  readdir,
-  readFile,
-  rename,
-  unlink,
-  writeFile,
-} from 'fs/promises'
-import { join } from 'path'
-import type { CacheAdapter } from '../types'
-import { encodeNamespace } from '../utils'
+import { createHash } from 'node:crypto'
+import { promises as fs } from 'node:fs'
+import { join } from 'node:path'
+import { LocalLock } from '../lock'
+import type { CacheAdapter, CacheInput, CacheLockOptions } from '../types'
+import { assertCacheInput, encodeNamespace, validateTtlSeconds } from '../utils'
 
-/** 安全序列化，避免错误信息中的值含循环引用或 BigInt 时再次抛错 */
-const safeStringify = (value: unknown): string => {
-  try {
-    return JSON.stringify(value) ?? '[unserializable]'
-  } catch {
-    return '[unserializable]'
-  }
-}
+const DELETE_BATCH_SIZE = 32
 
-/**
- * 标识 data 文件的数据类型
- * - json: 非二进制数据，JSON 序列化后存储到独立文件
- * - binary: 二进制数据（ArrayBuffer、ArrayBufferView、Blob），按原始字节存储到独立文件
- */
-type DataType = 'json' | 'binary'
-type BinaryValue = ArrayBuffer | ArrayBufferView | Blob
-
-/** meta 文件结构：仅保存时间信息与 data 类型，data 单独存放在 data 文件中 */
+/** data 文件保存 JSON 包装对象或原始字节，meta 只记录时间和类型。 */
 type MetaPayload = {
   time: number
   expireAt: number
-  type: DataType
-}
-
-const parseMeta = (raw: Buffer): MetaPayload | undefined => {
-  try {
-    const value: unknown = JSON.parse(raw.toString('utf-8'))
-    if (typeof value !== 'object' || value === null) return undefined
-
-    const meta = value as Partial<MetaPayload>
-    if (
-      typeof meta.time !== 'number' ||
-      !Number.isFinite(meta.time) ||
-      typeof meta.expireAt !== 'number' ||
-      !Number.isFinite(meta.expireAt) ||
-      meta.expireAt < 0 ||
-      (meta.type !== 'json' && meta.type !== 'binary')
-    ) {
-      return undefined
-    }
-    return {
-      time: meta.time,
-      expireAt: meta.expireAt,
-      type: meta.type,
-    }
-  } catch {
-    return undefined
-  }
+  type: 'json' | 'binary'
 }
 
 type FilePaths = { dir: string; meta: string; data: string }
@@ -78,79 +20,63 @@ const digest = (value: string): string => {
   return createHash('sha256').update(value).digest('hex')
 }
 
-const isBinary = (value: unknown): value is BinaryValue =>
-  value instanceof ArrayBuffer ||
-  ArrayBuffer.isView(value) ||
-  (typeof Blob !== 'undefined' && value instanceof Blob)
-
-/** 普通写入和条件写入使用相同的过期时间及类型规则。 */
-const createMeta = (value: unknown, expireSeconds = 0): MetaPayload => {
-  const time = Date.now()
-  return {
-    time,
-    expireAt: expireSeconds > 0 ? time + expireSeconds * 1000 : 0,
-    type: isBinary(value) ? 'binary' : 'json',
-  }
-}
-
-/** 将缓存值序列化为 data 文件内容 */
-const serialize = async (data: unknown, type: DataType): Promise<Buffer> => {
-  if (type === 'json') {
-    return Buffer.from(JSON.stringify({ data }), 'utf-8')
-  }
-  if (data instanceof ArrayBuffer) {
-    return Buffer.from(new Uint8Array(data))
-  }
-  if (ArrayBuffer.isView(data)) {
-    const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
-    return Buffer.from(bytes)
-  }
-  if (typeof Blob !== 'undefined' && data instanceof Blob) {
-    return Buffer.from(new Uint8Array(await data.arrayBuffer()))
-  }
-  throw new Error('不支持的二进制数据类型')
-}
-
-/**
- * 安全读取文件，ENOENT 返回 undefined
- */
-const readFileSafe = async (fp: string): Promise<Buffer | undefined> => {
+/** 解析失败或结构不符时，由调用方清理整个文件对。 */
+const parseObject = (raw: Buffer): Record<string, unknown> | undefined => {
   try {
-    return await readFile(fp)
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined
-    throw e
+    const value: unknown = JSON.parse(raw.toString())
+    if (typeof value === 'object' && value !== null) {
+      return value as Record<string, unknown>
+    }
+  } catch {
+    return undefined
   }
 }
 
-const fileExists = async (fp: string): Promise<boolean> => {
-  try {
-    await access(fp)
-    return true
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return false
-    throw e
+/** 仅忽略文件不存在的错误。 */
+const ignoreMissing = (error: NodeJS.ErrnoException): undefined => {
+  if (error.code !== 'ENOENT') {
+    throw error
   }
 }
 
-const unlinkSafe = async (fp: string): Promise<void> => {
-  try {
-    await unlink(fp)
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
+/** 即使有删除失败，也要等本批所有操作结束后再释放文件锁。 */
+const unlinkBatch = async (files: string[]): Promise<void> => {
+  const results = await Promise.allSettled(files.map(fs.unlink))
+  for (const result of results) {
+    if (result.status === 'rejected') {
+      ignoreMissing(result.reason)
+    }
   }
 }
 
+type FileAdapterOptions = {
+  /** 文件操作队列与本地锁每个锁键最多等待的任务数，默认 1000。 */
+  maxPending?: number
+}
+
+/** 文件操作和锁仅在同一实例内互斥，跨进程互斥请使用 Redis。 */
 export class FileAdapter implements CacheAdapter {
-  dir: string
-  private operationLock = new AsyncLock({ maxPending: 999999 })
+  private readonly localLock: LocalLock
+  private readonly operationLock: LocalLock
 
-  constructor(dir: string) {
-    this.dir = dir
+  constructor(
+    public dir: string,
+    options: FileAdapterOptions = {},
+  ) {
+    this.localLock = new LocalLock(options.maxPending)
+    this.operationLock = new LocalLock(options.maxPending)
+  }
+
+  lock<T>(
+    key: string,
+    fn: () => Promise<T> | T,
+    options: CacheLockOptions,
+  ): Promise<T> {
+    return this.localLock.run(key, fn, options.timeoutSeconds)
   }
 
   /** 未带用途前缀的普通键沿用扁平路径，不参与命名空间清理。 */
-  private filePaths(key: string): FilePaths {
+  private _filePaths(key: string): FilePaths {
     const match = /^([^:]*):(cache|lock|load):/.exec(key)
     let dir = this.dir
     if (match) {
@@ -161,156 +87,167 @@ export class FileAdapter implements CacheAdapter {
     return { dir, meta: `${base}_meta`, data: `${base}_data` }
   }
 
-  private runExclusive<T>(operation: () => Promise<T>): Promise<T> {
-    return this.operationLock.acquire('file-adapter', operation)
+  private _runExclusive<T>(operation: () => Promise<T>): Promise<T> {
+    return this.operationLock.run('file-adapter', operation, 0)
   }
 
-  private async deletePair(paths: FilePaths): Promise<void> {
-    await Promise.all([unlinkSafe(paths.meta), unlinkSafe(paths.data)])
+  private _deletePair(paths: FilePaths): Promise<void> {
+    return unlinkBatch([paths.meta, paths.data])
   }
 
   /** 清理损坏或过期的文件对，仅返回有效元数据。 */
-  private async readValidMeta(
+  private async _readValidMeta(
     paths: FilePaths,
   ): Promise<MetaPayload | undefined> {
-    const raw = await readFileSafe(paths.meta)
+    const raw = await fs.readFile(paths.meta).catch(ignoreMissing)
     if (!raw) {
       return undefined
     }
-    const meta = parseMeta(raw)
-    if (!meta || (meta.expireAt > 0 && Date.now() >= meta.expireAt)) {
-      await this.deletePair(paths)
-      return undefined
+
+    const { time, expireAt, type } = parseObject(raw) ?? {}
+    if (
+      typeof time === 'number' &&
+      Number.isFinite(time) &&
+      typeof expireAt === 'number' &&
+      Number.isFinite(expireAt) &&
+      (expireAt === 0 || expireAt > Date.now()) &&
+      (type === 'json' || type === 'binary')
+    ) {
+      return { time, expireAt, type }
     }
-    return meta
+    await this._deletePair(paths)
+    return undefined
   }
 
-  async set<T>(key: string, value: T, expireSeconds = 0): Promise<void> {
-    await this.runExclusive(async () => {
-      const paths = this.filePaths(key)
-      await mkdir(paths.dir, { recursive: true })
-      const meta = createMeta(value, expireSeconds)
-      const dataPayload = await serialize(value, meta.type)
-      await Promise.all([
-        writeFile(paths.meta, JSON.stringify(meta), 'utf-8'),
-        writeFile(paths.data, dataPayload),
+  async set<T>(
+    key: string,
+    value: CacheInput<T>,
+    expireSeconds = 0,
+  ): Promise<void> {
+    assertCacheInput(value)
+    const ttl = validateTtlSeconds(expireSeconds) * 1000
+    await this._runExclusive(async () => {
+      const paths = this._filePaths(key)
+      const time = Date.now()
+      const binary = value instanceof ArrayBuffer
+      const data = binary
+        ? new Uint8Array(value)
+        : JSON.stringify({ data: value })
+      const meta: MetaPayload = {
+        time,
+        expireAt: ttl === 0 ? 0 : time + ttl,
+        type: binary ? 'binary' : 'json',
+      }
+      await this._writePair(paths, data, JSON.stringify(meta))
+    })
+  }
+
+  /** 等两个文件都写完再重试或清理，避免迟到的写入污染下一个任务。 */
+  private async _writePair(
+    paths: FilePaths,
+    data: string | Uint8Array,
+    meta: string,
+  ): Promise<void> {
+    const write = () => {
+      return Promise.allSettled([
+        fs.writeFile(paths.data, data),
+        fs.writeFile(paths.meta, meta),
       ])
-    })
+    }
+    let results = await write()
+    if (
+      results.every(
+        (result) =>
+          result.status === 'rejected' && result.reason.code === 'ENOENT',
+      )
+    ) {
+      await fs.mkdir(paths.dir, { recursive: true })
+      results = await write()
+    }
+    const failed = results.find((result) => result.status === 'rejected')
+    if (!failed) {
+      return
+    }
+    // 两项都失败时不删除已有文件；只有部分成功时才清理文件对。
+    if (results.some((result) => result.status === 'fulfilled')) {
+      await this._deletePair(paths).catch(() => {})
+    }
+    throw failed.reason
   }
 
-  async setnx<T>(key: string, value: T, expireSeconds?: number): Promise<void> {
-    await this.runExclusive(async () => {
-      const paths = this.filePaths(key)
-      await mkdir(paths.dir, { recursive: true })
-      const meta = createMeta(value, expireSeconds)
-      const existing = await this.readValidMeta(paths)
-      if (existing && !(await fileExists(paths.data))) {
-        await this.deletePair(paths)
-      }
-      // meta 文件已存在时不创建 data 文件，避免覆盖现有缓存数据
-      try {
-        await writeFile(paths.meta, JSON.stringify(meta), {
-          encoding: 'utf-8',
-          flag: 'wx',
-        })
-      } catch (e) {
-        const code = (e as NodeJS.ErrnoException).code
-        if (code === 'EEXIST') {
-          throw new Error(
-            `setnx cache failed, key: ${key}, value: ${safeStringify(value)}, expireSeconds: ${expireSeconds}`,
-          )
-        }
-        throw e
-      }
-      try {
-        const dataPayload = await serialize(value, meta.type)
-        await writeFile(paths.data, dataPayload)
-      } catch (e) {
-        // 写入失败回滚 meta，避免遗留空 meta 但无 data 的脏键
-        await unlinkSafe(paths.meta)
-        throw e
-      }
-    })
-  }
-
-  async get<T>(key: string): Promise<T | undefined> {
-    return this.runExclusive(async () => {
-      const paths = this.filePaths(key)
-      const meta = await this.readValidMeta(paths)
+  get<T>(key: string): Promise<T | undefined> {
+    return this._runExclusive(async () => {
+      const paths = this._filePaths(key)
+      const meta = await this._readValidMeta(paths)
       if (!meta) {
         return undefined
       }
-      // meta 与 data 必须成对存在，缺失视为缓存未命中并清理
-      const dataBuf = await readFileSafe(paths.data)
-      if (!dataBuf) {
-        await this.deletePair(paths)
-        return undefined
+
+      const data = await fs.readFile(paths.data).catch(ignoreMissing)
+      if (data && meta.type === 'binary') {
+        // 只复制有效字节，不暴露 Buffer 的共享底层内存。
+        return new Uint8Array(data).buffer as T
       }
-      if (meta.type === 'binary') {
-        // 二进制数据统一返回独立的 ArrayBuffer，避免暴露 Buffer 的共享底层内存
-        const ab = new ArrayBuffer(dataBuf.byteLength)
-        new Uint8Array(ab).set(dataBuf)
-        return ab as unknown as T
+      const parsed = data && parseObject(data)
+      if (parsed && Object.hasOwn(parsed, 'data')) {
+        return parsed.data as T
       }
-      try {
-        const parsed = JSON.parse(dataBuf.toString('utf-8')) as { data: T }
-        return parsed.data
-      } catch {
-        await this.deletePair(paths)
-        return undefined
-      }
+      await this._deletePair(paths)
+      return undefined
     })
   }
 
-  async del(key: string): Promise<void> {
-    await this.runExclusive(() => this.deletePair(this.filePaths(key)))
+  del(key: string): Promise<void> {
+    return this._runExclusive(() => this._deletePair(this._filePaths(key)))
   }
 
   async expire(key: string, expireSeconds: number): Promise<void> {
-    if (!Number.isFinite(expireSeconds) || expireSeconds < 0) {
-      throw new Error(
-        `expire cache failed, key: ${key}, expireSeconds: must be a finite non-negative number, got ${expireSeconds}`,
-      )
-    }
-    await this.runExclusive(async () => {
-      const metaFp = this.filePaths(key).meta
-      const metaRaw = await readFileSafe(metaFp)
-      if (!metaRaw) return
-      const meta = parseMeta(metaRaw)
-      if (!meta) return
-      meta.expireAt = Date.now() + expireSeconds * 1000
-      const tmp = `${metaFp}.tmp.${process.pid}.${Date.now()}`
+    const ttl = validateTtlSeconds(expireSeconds) * 1000
+    await this._runExclusive(async () => {
+      const paths = this._filePaths(key)
+      const meta = await this._readValidMeta(paths)
+      if (!meta) {
+        return
+      }
+      if (ttl === 0) {
+        return this._deletePair(paths)
+      }
+
+      meta.expireAt = Date.now() + ttl
+      const tmp = `${paths.meta}.tmp.${process.pid}.${Date.now()}`
       try {
-        await writeFile(tmp, JSON.stringify(meta), 'utf-8')
-        await rename(tmp, metaFp)
-      } catch (e) {
-        await unlinkSafe(tmp)
-        throw e
+        await fs.writeFile(tmp, JSON.stringify(meta))
+        await fs.rename(tmp, paths.meta)
+      } catch (error) {
+        // 清理失败不能覆盖写入或重命名元数据时的错误。
+        await fs.unlink(tmp).catch(() => {})
+        throw error
       }
     })
   }
 
-  async clear(namespace: string): Promise<void> {
-    await this.runExclusive(async () => {
+  clear(namespace: string): Promise<void> {
+    return this._runExclusive(async () => {
       const dir = join(this.dir, digest(encodeNamespace(namespace)), 'cache')
-      let entries
-      try {
-        entries = await readdir(dir, { withFileTypes: true })
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
-          return
+      const entries = await fs
+        .readdir(dir, { withFileTypes: true })
+        .catch(ignoreMissing)
+      const batch: string[] = []
+      for (const entry of entries ?? []) {
+        if (!entry.isFile() || !/^[a-f0-9]{64}_(meta|data)$/.test(entry.name)) {
+          continue
         }
-        throw e
+        batch.push(join(dir, entry.name))
+        if (batch.length === DELETE_BATCH_SIZE) {
+          await unlinkBatch(batch)
+          batch.length = 0
+        }
       }
-      for (const entry of entries) {
-        if (entry.isFile() && /^[a-f0-9]{64}_(meta|data)$/.test(entry.name)) {
-          await unlinkSafe(join(dir, entry.name))
-        }
+      if (batch.length) {
+        await unlinkBatch(batch)
       }
     })
   }
 
-  async close(): Promise<void> {
-    // no-op
-  }
+  async close(): Promise<void> {}
 }

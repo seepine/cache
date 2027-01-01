@@ -1,5 +1,14 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  expectTypeOf,
+  it,
+  vi,
+} from 'vitest'
+import { MemoryAdapter } from './adapt/memory'
 import { Cache } from '.'
 import { sleep } from './utils'
 
@@ -36,19 +45,77 @@ describe('Cache（基础功能）', () => {
     expect(await cache.get('age')).toBeUndefined()
   })
 
-  it('TTL 到期后会自动失效', async () => {
-    await cache.set('token', 'ok', 0.05)
-    expect(await cache.get('token')).toBe('ok')
-
-    await sleep(120)
-    expect(await cache.get('token')).toBeUndefined()
+  it('未传 Adapter 时默认使用 MemoryAdapter', async () => {
+    await cache.set('default', 'memory')
+    expect(cache['adapter']).toBeInstanceOf(MemoryAdapter)
+    expect(await cache.get('default')).toBe('memory')
   })
 
-  it('支持字符串 TTL（1s）', async () => {
+  it('未传 Adapter 时可以启用多级缓存', async () => {
+    cache = new Cache({ multiLevelEnabled: true })
+    await cache.set('multi', 'memory')
+    expect(cache['adapter']).toBeInstanceOf(MemoryAdapter)
+    expect(await cache.get('multi')).toBe('memory')
+  })
+
+  it('纯内存与多级缓存都保留空值和类似内部记录的对象', async () => {
+    const record = { __cacheValueVersion: 1, expireAt: null, ttl: 0, data: 1 }
+    for (const multiLevelEnabled of [false, true]) {
+      const local = new Cache({ multiLevelEnabled })
+      for (const value of [null, 0, false, '', record]) {
+        await local.set('key', value)
+        expect(await local.getOrSet('key', () => '不应重新加载')).toBe(value)
+      }
+      await local.set('key', undefined)
+      expect(await local.get('key')).toBeUndefined()
+      await local.close()
+    }
+  })
+
+  it('二进制只接受 ArrayBuffer，拒绝写入时保留原值', async () => {
+    const bytes = Uint8Array.of(1, 2).buffer
+    await cache.set('bytes', bytes)
+    // @ts-expect-error Buffer 不是允许的二进制输入
+    const writing = cache.set('bytes', Buffer.from([3]))
+    await expect(writing).rejects.toThrow('ArrayBuffer')
+    expect(await cache.get('bytes')).toBe(bytes)
+  })
+
+  it('getOrSet 拒绝不支持的二进制加载结果，之后可以正常加载', async () => {
+    cache = new Cache({ multiLevelEnabled: true })
+    // @ts-expect-error 异步加载函数也不能返回视图
+    const loading = cache.getOrSet('bytes', async () => Uint8Array.of(1))
+    await expect(loading).rejects.toThrow('ArrayBuffer')
+    const load = vi.fn(async () => Uint8Array.of(1, 2).buffer)
+    const first = await cache.getOrSet('bytes', load)
+    expectTypeOf(first).toEqualTypeOf<ArrayBuffer>()
+    expect(first).toBeInstanceOf(ArrayBuffer)
+    expect(await cache.getOrSet('bytes', load)).toBe(first)
+    expect(load).toHaveBeenCalledTimes(1)
+  })
+
+  it('set 和 getOrSet 拒绝小数秒，不会覆盖缓存或执行加载', async () => {
+    await cache.set('token', 'ok', 0)
+    await expect(cache.set('token', 'new', 0.5)).rejects.toThrow(
+      'invalid ttl value',
+    )
+    expect(await cache.get('token')).toBe('ok')
+
+    const load = vi.fn(() => 'new')
+    await expect(cache.getOrSet('missing', load, 1.5)).rejects.toThrow(
+      'invalid ttl value',
+    )
+    expect(load).not.toHaveBeenCalled()
+  })
+
+  it('数字秒数和带单位的 TTL 按相同时间过期', async () => {
+    await cache.set('token', 'ok', 1)
     await cache.set('code', '1234', '1s')
+    expect(await cache.get('token')).toBe('ok')
     expect(await cache.get('code')).toBe('1234')
 
     await sleep(1200)
+    expect(await cache.get('token')).toBeUndefined()
     expect(await cache.get('code')).toBeUndefined()
   })
 
@@ -77,28 +144,15 @@ describe('Cache（基础功能）', () => {
   })
 
   it('getOrSet：加锁后如果别人已写入，直接返回已存在值', async () => {
-    const originalGet = cache.get.bind(cache)
-    let getCount = 0
-    let getFnCalled = false
+    const getFn = vi.fn()
+    const get = vi.spyOn(cache, 'get')
+    // 第一次读取已经未命中，等锁前由另一个写入填充缓存。
+    const loading = cache.getOrSet('race-key', getFn)
+    await cache.set('race-key', 'from-cache')
 
-    ;(cache as any).get = async (key: string) => {
-      getCount += 1
-      if (getCount === 1) {
-        return undefined
-      }
-      if (getCount === 2) {
-        return 'from-cache'
-      }
-      return originalGet(key)
-    }
-
-    const value = await cache.getOrSet('race-key', async () => {
-      getFnCalled = true
-      return 'from-fn'
-    })
-
-    expect(value).toBe('from-cache')
-    expect(getFnCalled).toBe(false)
+    expect(await loading).toBe('from-cache')
+    expect(get).toHaveBeenCalledTimes(2)
+    expect(getFn).not.toHaveBeenCalled()
   })
 })
 

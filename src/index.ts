@@ -1,265 +1,196 @@
-import { AsyncResource } from 'node:async_hooks'
-import { LRUCache } from 'lru-cache'
-import AsyncLock from 'async-lock'
+import { MemoryAdapter } from './adapt/memory'
+import { NearCache, type CacheValue } from './near-cache'
 import type {
   CacheAdapter,
   CacheConstructorOpts,
-  CacheOptions,
+  CacheInput,
+  CacheLockOptions,
   TtlValue,
 } from './types'
-import {
-  encodeNamespace,
-  genRandomInteger,
-  parseTtlSecond,
-  sleep,
-} from './utils'
+import { assertCacheInput, encodeNamespace, parseTtlSecond } from './utils'
 export * from './types'
+export { MemoryAdapter }
 export type GloalKeys = string
 
+/** 仅对本库写入的版本化记录解包，旧值原样读取但不回填。 */
+const isCacheValue = <T>(value: unknown): value is CacheValue<T> => {
+  if (typeof value !== 'object' || value === null) {
+    return false
+  }
+  const record = value as Partial<CacheValue<T>>
+  return (
+    record.__cacheValueVersion === 1 &&
+    Number.isFinite(record.ttl) &&
+    (record.expireAt === null || Number.isFinite(record.expireAt)) &&
+    'data' in record
+  )
+}
+
 export class Cache<Keys = GloalKeys> {
-  private options: CacheOptions
-  private readonly encodedNamespace: string
-  private asyncLock: AsyncLock
-  private isMemoryMode: boolean
-  private memoryCache: LRUCache<string, any> | undefined
-  private multiCache: LRUCache<string, any> | undefined
-  private adapter: CacheAdapter | undefined
+  private readonly namespace: string
+  private readonly prefix: string
+  private readonly adapter: CacheAdapter
+  private readonly lockOptions: CacheLockOptions
+  private readonly direct: boolean
+  private readonly nearCache?: NearCache
 
-  constructor(opts?: CacheConstructorOpts) {
-    this.options = {
-      namespace: opts?.namespace ?? 'cache',
-      multiLevelEnabled: opts?.multiLevelEnabled ?? false,
-      multiLevelTtl: opts?.multiLevelTtl ?? 1000,
-      lockTimeoutSeconds: opts?.lockTimeoutSeconds ?? 0,
-      lockAcquireIntervalMs: opts?.lockAcquireIntervalMs ?? 100,
-      lockWatchDogSeconds: opts?.lockWatchDogSeconds ?? 20,
+  constructor(opts: CacheConstructorOpts = {}) {
+    this.namespace = opts.namespace ?? 'cache'
+    this.prefix = `${encodeNamespace(this.namespace)}:`
+    this.adapter = opts.adapter ?? new MemoryAdapter()
+    this.lockOptions = {
+      timeoutSeconds: opts.lockTimeoutSeconds ?? 0,
+      acquireIntervalMs: opts.lockAcquireIntervalMs ?? 100,
+      watchDogSeconds: opts.lockWatchDogSeconds ?? 20,
     }
-    this.encodedNamespace = encodeNamespace(this.options.namespace)
-    this.asyncLock = new AsyncLock({
-      maxPending: 999999,
+    // 仅实例独占的单层内存缓存无需跨层传递过期元数据。
+    this.direct = !opts.adapter && !opts.multiLevelEnabled
+    if (!opts.multiLevelEnabled) {
+      return
+    }
+
+    const max = opts.multiLevelMaxEntries ?? 999
+    const ttl = opts.multiLevelTtl ?? 5000
+    this.nearCache = new NearCache(max, ttl)
+  }
+
+  private _buildKey(purpose: 'cache' | 'lock' | 'load', key: Keys): string {
+    return `${this.prefix}${purpose}:${key}`
+  }
+
+  private _runLock<T>(
+    purpose: 'lock' | 'load',
+    key: Keys,
+    fn: () => Promise<T> | T,
+    timeoutSeconds?: number,
+  ): Promise<T> {
+    return this.adapter.lock(this._buildKey(purpose, key), fn, {
+      ...this.lockOptions,
+      timeoutSeconds: timeoutSeconds ?? this.lockOptions.timeoutSeconds,
     })
-
-    this.isMemoryMode = opts?.adapter === undefined
-    if (this.isMemoryMode) {
-      this.memoryCache = new LRUCache({ max: 999999 })
-    } else {
-      this.multiCache = new LRUCache({ max: 999999 })
-      this.adapter = opts?.adapter
-    }
   }
 
-  /** 用途段独立于命名空间和业务键，避免不同类型的键互相覆盖。 */
-  private buildKey(purpose: 'cache' | 'lock' | 'load', key: Keys): string {
-    return `${this.encodedNamespace}:${purpose}:${key}`
+  async set<T>(key: Keys, value: CacheInput<T>, ttl?: TtlValue): Promise<this> {
+    return this._write(key, value, parseTtlSecond(ttl))
   }
 
-  /**
-   * 设置缓存
-   * @param key 缓存键
-   * @param value 缓存值
-   * @param ttl 过期时间，单位秒，也支持字符串格式如 '10s', '5m' 等
-   * @returns 当前实例
-   */
-  async set<T>(key: Keys, value: T, ttl?: TtlValue): Promise<this> {
-    const ttlSecond = parseTtlSecond(ttl)
-    const k = this.buildKey('cache', key)
-    if (this.isMemoryMode) {
-      this.memoryCache?.set(k, value, {
-        ttl: ttlSecond * 1000, // LRUCache的ttl单位是毫秒，而parseTtlSecond返回的是秒，所以需要转换
-      })
+  /** set 和 getOrSet 共用写入逻辑，业务 TTL 已换算为整数秒。 */
+  private async _write(
+    key: Keys,
+    value: unknown,
+    seconds: number,
+  ): Promise<this> {
+    if (value === undefined) {
+      await this.del(key)
       return this
     }
-    await this.adapter?.set(k, value, ttlSecond)
-    if (this.options.multiLevelEnabled) {
-      this.multiCache?.set(k, value, {
-        ttl: this.options.multiLevelTtl, // 多级缓存的内存层使用 multiLevelTtl，保持短时间缓存
-      })
+    const cacheKey = this._buildKey('cache', key)
+    if (this.direct) {
+      await this.adapter.set(cacheKey, value, seconds)
+      return this
     }
+    assertCacheInput(value)
+    const ttlMs = seconds * 1000
+    const record: CacheValue<unknown> | undefined =
+      value instanceof ArrayBuffer
+        ? undefined
+        : {
+            __cacheValueVersion: 1,
+            expireAt: ttlMs > 0 ? Date.now() + ttlMs : null,
+            ttl: ttlMs,
+            data: value,
+          }
+    const nearCache = this.nearCache
+    const write = nearCache?.begin(cacheKey, 'write')
+    let canFill: boolean | undefined
+    try {
+      await this.adapter.set(cacheKey, record ?? value, seconds)
+    } finally {
+      canFill = nearCache?.finish(cacheKey, write)
+    }
+    nearCache?.update(cacheKey, canFill ? record : undefined)
     return this
   }
 
-  /**
-   * 获取缓存值
-   * @param key 缓存键
-   * @returns 缓存值或undefined
-   */
-  async get<T>(key: Keys): Promise<T | undefined> {
-    const k = this.buildKey('cache', key)
-    if (this.isMemoryMode) {
-      return this.memoryCache?.get(k)
-    }
-    if (this.options.multiLevelEnabled) {
-      const value = this.multiCache?.get(k)
-      if (value !== undefined) {
-        return value
-      }
-    }
-    const value = await this.adapter?.get<T>(k)
-    if (value !== undefined && this.options.multiLevelEnabled) {
-      this.multiCache?.set(k, value, {
-        ttl: this.options.multiLevelTtl,
-      })
-    }
-    return value
+  get<T>(key: Keys): Promise<T | undefined> {
+    const cacheKey = this._buildKey('cache', key)
+    return this.direct ? this.adapter.get<T>(cacheKey) : this._read<T>(cacheKey)
   }
 
-  /**
-   * 删除缓存
-   * @param key 缓存键
-   */
+  /** 旧格式值可读，但不回填一级缓存。 */
+  private async _read<T>(cacheKey: string): Promise<T | undefined> {
+    const nearCache = this.nearCache
+    const cached = nearCache?.get(cacheKey)
+    if (cached) {
+      return cached.data as T
+    }
+
+    const read = nearCache?.begin(cacheKey, 'read')
+    let value: T | CacheValue<T> | undefined
+    let canFill: boolean | undefined
+    try {
+      value = await this.adapter.get<T | CacheValue<T>>(cacheKey)
+    } finally {
+      canFill = nearCache?.finish(cacheKey, read)
+    }
+    if (!isCacheValue<T>(value)) {
+      return value
+    }
+    if (value.expireAt !== null && Date.now() >= value.expireAt) {
+      return undefined
+    }
+    if (canFill) {
+      nearCache?.update(cacheKey, value)
+    }
+    return value.data
+  }
+
   async del(key: Keys): Promise<void> {
-    const k = this.buildKey('cache', key)
-    if (this.isMemoryMode) {
-      this.memoryCache?.delete(k)
-      return
-    }
-    await this.adapter?.del(k)
-    if (this.options.multiLevelEnabled) {
-      this.multiCache?.delete(k)
-    }
-    return
+    const cacheKey = this._buildKey('cache', key)
+    await this.adapter.del(cacheKey)
+    this.nearCache?.invalidate(cacheKey)
   }
 
-  /**
-   * 如果缓存中存在则返回，否则执行getFn获取值并缓存
-   * @param key 缓存键
-   * @param getFn 获取值的函数
-   * @param ttl 过期时间，单位秒，也支持字符串格式如 '10s', '5m' 等
-   * @returns 缓存值
-   */
   async getOrSet<T>(
     key: Keys,
-    getFn: () => Promise<T> | T,
+    getFn: () => Promise<CacheInput<T>> | CacheInput<T>,
     ttl?: TtlValue,
   ): Promise<T> {
+    const seconds = parseTtlSecond(ttl)
     const cached = await this.get<T>(key)
     if (cached !== undefined) {
       return cached
     }
-    return this.withLock('load', key, async () => {
+    const load = async (): Promise<T> => {
       const existing = await this.get<T>(key)
       if (existing !== undefined) {
         return existing
       }
       const result = await getFn()
       if (result !== undefined) {
-        await this.set(key, result, ttl)
+        await this._write(key, result, seconds)
       }
       return result
-    })
+    }
+    return this._runLock('load', key, load)
   }
 
-  /**
-   * 仅清空当前命名空间的缓存，保留业务锁和加载锁
-   */
   async clear(): Promise<void> {
-    if (this.isMemoryMode) {
-      this.memoryCache?.clear()
-      return
-    }
-    await this.adapter?.clear(this.options.namespace)
-    if (this.options.multiLevelEnabled) {
-      this.multiCache?.clear()
-    }
+    await this.adapter.clear(this.namespace)
+    this.nearCache?.clear()
   }
 
-  /**
-   * 分布式锁，获取锁后执行fn，执行完成后自动释放锁
-   * @param key 锁的键
-   * @param fn 执行的函数
-   * @param timeoutSeconds 获取锁超时时间，默认0秒(lockTimeoutSeconds)，表示一直获取锁直到成功
-   * @returns 函数执行结果
-   */
   async lock<T>(
     key: Keys,
     fn: () => Promise<T> | T,
     timeoutSeconds?: number,
   ): Promise<T> {
-    return this.withLock('lock', key, fn, timeoutSeconds)
+    return this._runLock('lock', key, fn, timeoutSeconds)
   }
 
-  /** 同一业务键的业务锁与加载锁独立排队，共用获取、续约和释放逻辑。 */
-  private async withLock<T>(
-    purpose: 'lock' | 'load',
-    key: Keys,
-    fn: () => Promise<T> | T,
-    timeoutSeconds?: number,
-  ): Promise<T> {
-    const lockKey = this.buildKey(purpose, key)
-    const timeout = timeoutSeconds ?? this.options.lockTimeoutSeconds
-
-    if (timeout < 0) {
-      throw new Error(
-        `lock cache failed, key: ${key}, timeoutSeconds: must be greater than or equal to 0`,
-      )
-    }
-    const adapter = this.adapter
-    if (adapter === undefined) {
-      // async-lock 在上一位持锁者的上下文中唤醒队列，排队前绑定调用者的上下文。
-      const task = this.asyncLock.isBusy(lockKey) ? AsyncResource.bind(fn) : fn
-      return await this.asyncLock.acquire(lockKey, task, {
-        timeout: timeout * 1000, // async-lock 期望毫秒，0 * 1000 = 0 仍代表无限等待
-      })
-    }
-
-    // 锁的值，包含时间戳和随机数，确保唯一性
-    const lockValue = `${Date.now()}_${genRandomInteger(1000, 9999)}`
-
-    // 锁超时转为毫秒
-    const acquireTimeoutMs = timeout * 1000
-    // 获取锁的截止时间，0或负数表示无限等待
-    const acquireDeadline =
-      acquireTimeoutMs > 0 ? Date.now() + acquireTimeoutMs : undefined
-    // 看门狗过期时间，双倍+5秒，确保在锁过期前能续约成功
-    const watchDogExpireSeconds = this.options.lockWatchDogSeconds * 2 + 5
-
-    // 通过setnx命令尝试获取锁，成功返回true，失败返回false
-    const acquireLock = async (): Promise<boolean> => {
-      try {
-        await adapter.setnx(lockKey, lockValue, watchDogExpireSeconds)
-        return true
-      } catch {
-        return false
-      }
-    }
-    // 等待获取锁，直到成功或超时
-    while (!(await acquireLock())) {
-      // 如果设置了超时时间且已经超过了截止时间，则抛出错误
-      if (acquireDeadline !== undefined && Date.now() >= acquireDeadline) {
-        throw new Error(
-          `lock acquire failed, key: ${key}, timeoutSeconds: ${timeout} while acquiring redis lock`,
-        )
-      }
-      // 等待lockAcquireInterval 毫秒后重试获取锁
-      await sleep(this.options.lockAcquireIntervalMs)
-    }
-
-    // 成功获取锁，启动看门狗定时器，定期续约锁的过期时间，防止锁过期被其他客户端获取
-    const watchDogTimer = setInterval(async () => {
-      const currentValue = await adapter.get(lockKey)
-      if (currentValue === lockValue) {
-        await adapter.expire(lockKey, watchDogExpireSeconds)
-      }
-    }, this.options.lockWatchDogSeconds * 1000)
-
-    try {
-      return await fn()
-    } finally {
-      clearInterval(watchDogTimer)
-      // 释放锁，只有持有锁的客户端才能释放
-      const currentValue = await adapter.get(lockKey)
-      if (currentValue === lockValue) {
-        await adapter.del(lockKey)
-      }
-    }
-  }
-
-  /**
-   * 关闭连接
-   */
   async close(): Promise<void> {
     try {
-      await this.adapter?.close()
+      await this.adapter.close()
     } catch {}
   }
 }

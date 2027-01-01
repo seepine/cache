@@ -1,6 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createHash } from 'crypto'
-import {
+import fs, {
   mkdir,
   mkdtemp,
   readFile,
@@ -9,9 +9,10 @@ import {
   unlink,
   writeFile,
 } from 'fs/promises'
-import { join } from 'path'
+import { basename, join } from 'path'
 import { Cache } from '../index'
 import { FileAdapter } from './file'
+import { sleep } from '../utils'
 
 describe('FileAdapter（基础功能）', () => {
   let dir: string
@@ -24,6 +25,7 @@ describe('FileAdapter（基础功能）', () => {
   })
 
   afterEach(async () => {
+    vi.restoreAllMocks()
     await client.close()
     await rm(dir, { recursive: true, force: true })
   })
@@ -55,35 +57,35 @@ describe('FileAdapter（基础功能）', () => {
     })
   })
 
-  it('set 可以保存 Blob，并在读取时返回 ArrayBuffer', async () => {
-    const bytes = Uint8Array.from([10, 20, 30, 40])
-
-    await client.set('blob', new Blob([bytes]))
-
-    const result = await client.get<ArrayBuffer>('blob')
-    expect(result).toBeInstanceOf(ArrayBuffer)
-    expect(Array.from(new Uint8Array(result!))).toEqual(Array.from(bytes))
+  it('拒绝直接写入 Blob，不生成缓存文件', async () => {
+    // @ts-expect-error Blob 需要由调用方先转为 ArrayBuffer
+    const writing = client.set('blob', new Blob(['data']))
+    await expect(writing).rejects.toThrow('ArrayBuffer')
+    expect(await readdir(dir)).toHaveLength(0)
   })
 
-  it('set 可以保存 Buffer 和带偏移量的 Uint8Array', async () => {
-    const source = Uint8Array.from([99, 1, 2, 3, 99])
-    const view = source.subarray(1, 4)
-    const buffer = Buffer.from([4, 5, 6])
-
-    await client.set('uint8-array', view)
-    await client.set('buffer', buffer)
-
-    const viewResult = await client.get<ArrayBuffer>('uint8-array')
-    const bufferResult = await client.get<ArrayBuffer>('buffer')
-    expect(Array.from(new Uint8Array(viewResult!))).toEqual([1, 2, 3])
-    expect(Array.from(new Uint8Array(bufferResult!))).toEqual([4, 5, 6])
-  })
+  it.each([false, true])(
+    'getOrSet 首次加载和文件命中均为 ArrayBuffer，多级缓存：%s',
+    async (multiLevelEnabled) => {
+      const cache = new Cache({ adapter: client, multiLevelEnabled })
+      // @ts-expect-error 首次加载也不能返回 Buffer
+      const invalid = cache.getOrSet('binary', () => Buffer.from([1, 2]))
+      await expect(invalid).rejects.toThrow('ArrayBuffer')
+      const load = vi.fn(() => Uint8Array.of(1, 2, 255).buffer)
+      for (let i = 0; i < 2; i++) {
+        const result = await cache.getOrSet('binary', load)
+        expect(result).toBeInstanceOf(ArrayBuffer)
+        expect(Array.from(new Uint8Array(result))).toEqual([1, 2, 255])
+      }
+      expect(load).toHaveBeenCalledTimes(1)
+    },
+  )
 
   it('set 传入过期时间时，到期后会返回 undefined 并删除文件', async () => {
     await client.set('age', '18', 1)
     expect(await client.get<string>('age')).toBe('18')
 
-    await new Promise((resolve) => setTimeout(resolve, 1200))
+    await sleep(1200)
     expect(await client.get('age')).toBeUndefined()
 
     const files = await readdir(dir)
@@ -114,79 +116,29 @@ describe('FileAdapter（基础功能）', () => {
     expect(files.every((file) => Buffer.byteLength(file) === 69)).toBe(true)
   })
 
-  it('setnx：同一个 key 第二次设置会失败并 reject', async () => {
-    await client.setnx('only-once', 'first')
-    await expect(client.setnx('only-once', 'second')).rejects.toThrow(
-      'setnx cache failed',
-    )
-  })
-
-  it('setnx 传入 value 含循环引用时仍能安全抛出', async () => {
-    const obj: any = { a: 1 }
-    obj.self = obj
-    await client.setnx('loop', 'first')
-    await expect(client.setnx('loop', obj)).rejects.toThrow(
-      'setnx cache failed',
-    )
-  })
-
-  it('setnx 序列化失败时会回滚 meta 文件', async () => {
-    const obj: any = { a: 1 }
-    obj.self = obj
-
-    await expect(client.setnx('invalid', obj)).rejects.toThrow(
-      'Converting circular structure to JSON',
-    )
-    expect(await readdir(dir)).toHaveLength(0)
-    await expect(client.setnx('invalid', 'ok')).resolves.toBeUndefined()
-  })
-
-  it('setnx 支持过期时间，第二次调用仍因键存在而失败', async () => {
-    await client.setnx('k', 'v', 60)
-    await expect(client.setnx('k', 'v2', 60)).rejects.toThrow(
-      'setnx cache failed',
-    )
-  })
-
-  it('setnx 可以重新设置已过期的 key', async () => {
-    await client.setnx('expired', 'first', 0.01)
-    await new Promise((resolve) => setTimeout(resolve, 20))
-
-    await expect(client.setnx('expired', 'second')).resolves.toBeUndefined()
-    expect(await client.get('expired')).toBe('second')
-  })
-
-  it('setnx 可以清理缺失 data 文件的 key 后重新设置', async () => {
-    await client.set('incomplete', 'first')
-    await unlink(cacheFilePaths(dir, 'incomplete').data)
-
-    await expect(client.setnx('incomplete', 'second')).resolves.toBeUndefined()
-    expect(await client.get('incomplete')).toBe('second')
-  })
-
-  it('setnx 可以保存 ArrayBuffer', async () => {
-    const bytes = Uint8Array.from([1, 2, 3])
-
-    await client.setnx('binary', bytes.buffer)
-
-    const result = await client.get<ArrayBuffer>('binary')
-    expect(Array.from(new Uint8Array(result!))).toEqual(Array.from(bytes))
-  })
-
-  it('setnx 写入 Blob 期间，并发 get 会等待完整数据', async () => {
-    const delayedBlob = createDelayedBlob()
-
-    const setting = client.setnx('delayed-binary', delayedBlob.blob)
-    await delayedBlob.started
+  it('set 写入期间，并发 get 会等待完整数据', async () => {
+    const release = delayNextWrite()
+    const setting = client.set('delayed-binary', Uint8Array.of(1, 2).buffer)
     const reading = client.get<ArrayBuffer>('delayed-binary')
-    await new Promise((resolve) => setTimeout(resolve, 10))
-    delayedBlob.release()
+    await sleep(10)
+    release()
 
     await setting
     const result = await reading
-    expect(Buffer.from(result!)).toEqual(Buffer.from('data'))
+    expect(Array.from(new Uint8Array(result!))).toEqual([1, 2])
     expect(await readdir(dir)).toHaveLength(2)
   })
+
+  it.each(['data', 'meta'] as const)(
+    '%s 路径被目录占用时，set 失败不会留下另一半文件',
+    async (part) => {
+      const blocked = cacheFilePaths(dir, 'broken')[part]
+      await mkdir(blocked)
+
+      await expect(client.set('broken', 'value')).rejects.toThrow()
+      expect(await readdir(dir)).toEqual([basename(blocked)])
+    },
+  )
 
   it('get 在 key 不存在时返回 undefined', async () => {
     expect(await client.get('not-exists')).toBeUndefined()
@@ -194,19 +146,22 @@ describe('FileAdapter（基础功能）', () => {
 
   it('get 在 meta 文件结构被破坏时返回 undefined 并清理文件', async () => {
     await client.set('bad-meta', 'ok')
-    await writeRaw(cacheFilePaths(dir, 'bad-meta').meta, '{}')
+    await writeFile(cacheFilePaths(dir, 'bad-meta').meta, '{}')
 
     expect(await client.get('bad-meta')).toBeUndefined()
     expect(await readdir(dir)).toHaveLength(0)
   })
 
-  it('get 在 JSON data 文件内容被破坏时返回 undefined 并清理文件', async () => {
-    await client.set('bad-data', 'ok')
-    await writeRaw(cacheFilePaths(dir, 'bad-data').data, '{not json')
+  it.each(['{not json', '{}'])(
+    'get 在 JSON 损坏或缺少 data 字段时清理文件：%s',
+    async (content) => {
+      await client.set('bad-data', 'ok')
+      await writeFile(cacheFilePaths(dir, 'bad-data').data, content)
 
-    expect(await client.get('bad-data')).toBeUndefined()
-    expect(await readdir(dir)).toHaveLength(0)
-  })
+      expect(await client.get('bad-data')).toBeUndefined()
+      expect(await readdir(dir)).toHaveLength(0)
+    },
+  )
 
   it('get 在 data 文件缺失时返回 undefined 并清理 meta 文件', async () => {
     await client.set('missing-data', 'ok')
@@ -229,18 +184,49 @@ describe('FileAdapter（基础功能）', () => {
   it('expire 可以延长已有 key 的过期时间', async () => {
     await client.set('k', 'v', 1)
     await client.expire('k', 60)
-    await new Promise((resolve) => setTimeout(resolve, 1200))
+    await sleep(1200)
     expect(await client.get<string>('k')).toBe('v')
+  })
+
+  it('expire 清理临时文件失败时仍抛出原始的重命名错误', async () => {
+    await client.set('k', 'v')
+    const renameError = new Error('重命名失败')
+    vi.spyOn(fs, 'rename').mockRejectedValueOnce(renameError)
+    const cleanup = vi.spyOn(fs, 'unlink')
+    cleanup.mockRejectedValueOnce(new Error('清理失败'))
+
+    await expect(client.expire('k', 60)).rejects.toBe(renameError)
+    expect(cleanup).toHaveBeenCalled()
+  })
+
+  it('expire 不会让已过期但尚未读取的缓存复活', async () => {
+    await client.set('k', 'v', 1)
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 1001)
+    await client.expire('k', 60)
+
+    expect(await client.get('k')).toBeUndefined()
+    expect(await readdir(dir)).toHaveLength(0)
+  })
+
+  it('expire(0) 立即删除缓存，无需等到下次读取', async () => {
+    await client.set('k', 'v')
+    await client.expire('k', 0)
+
+    expect(await readdir(dir)).toHaveLength(0)
+    expect(await client.get('k')).toBeUndefined()
   })
 
   it('expire 一个不存在的 key 是 no-op', async () => {
     await expect(client.expire('missing', 60)).resolves.toBeUndefined()
   })
 
-  it('expire 校验非有限数值时抛错', async () => {
+  it.each([-1, 0.5, NaN])('set 和 expire 拒绝无效秒数 %s', async (ttl) => {
     await client.set('k', 'v')
-    await expect(client.expire('k', NaN)).rejects.toThrow('expire cache failed')
-    await expect(client.expire('k', -1)).rejects.toThrow('expire cache failed')
+    await expect(client.set('k', 'new', ttl)).rejects.toThrow(
+      'invalid ttl value',
+    )
+    await expect(client.expire('k', ttl)).rejects.toThrow('invalid ttl value')
+    expect(await client.get('k')).toBe('v')
   })
 
   it('clear 只清理目标缓存文件，保留其他命名空间、旧文件和无关文件', async () => {
@@ -250,9 +236,9 @@ describe('FileAdapter（基础功能）', () => {
     await other.set('key', 'b')
     await client.set('legacy', '旧数据')
     const cacheDir = join(dir, digest('app'), 'cache')
-    await writeRaw(join(cacheDir, 'notes_meta'), '保留')
+    await writeFile(join(cacheDir, 'notes_meta'), '保留')
     await mkdir(join(cacheDir, 'nested'))
-    await writeRaw(join(cacheDir, 'nested', 'file'), '保留')
+    await writeFile(join(cacheDir, 'nested', 'file'), '保留')
 
     await cache.clear()
 
@@ -265,59 +251,46 @@ describe('FileAdapter（基础功能）', () => {
     )
   })
 
-  it('clear 不改变业务锁和加载锁的持有者及到期时间，仍可续约和释放', async () => {
-    const cache = new Cache({
+  it('clear 不会释放业务锁或加载锁等待队列', async () => {
+    const options = {
       adapter: client,
       namespace: 'app',
       lockTimeoutSeconds: 0.5,
       lockAcquireIntervalMs: 5,
-    })
-    const locks = ['app:lock:k', 'app:load:k']
-    const lockDir = join(dir, digest('app'), 'locks')
-    const readMeta = async (key: string) => {
-      const { meta } = cacheFilePaths(lockDir, key)
-      return JSON.parse(await readFile(meta, 'utf8'))
     }
+    const cache = new Cache(options)
+    const other = new Cache(options)
+    const events: string[] = []
+    let waitingLock!: Promise<void>
+    let waitingLoad!: Promise<string>
 
     await cache.lock('k', async () => {
-      const value = await cache.getOrSet('k', async () => {
+      await cache.getOrSet('k', async () => {
         await cache.set('other', '清除')
-        const before = []
-        for (const key of locks) {
-          const owner = await client.get(key)
-          const meta = await readMeta(key)
-          before.push({ key, owner, meta })
-        }
-
         await cache.clear()
         expect(await cache.get('other')).toBeUndefined()
-        for (const { key, owner, meta } of before) {
-          expect(await client.get(key)).toBe(owner)
-          expect(await readMeta(key)).toEqual(meta)
-          await expect(client.setnx(key, '抢占')).rejects.toThrow(
-            'setnx cache failed',
-          )
-          await client.expire(key, 90)
-          expect((await readMeta(key)).expireAt).toBeGreaterThan(meta.expireAt)
-        }
+        waitingLock = other.lock('k', () => {
+          events.push('下一把业务锁')
+        })
+        waitingLoad = other.getOrSet('k', () => '重复加载')
+        await sleep(20)
+        events.push('加载完成')
         return 'ok'
       })
-      expect(value).toBe('ok')
-      expect(await cache.getOrSet('k', () => '未命中')).toBe('ok')
-      expect(await client.get('app:load:k')).toBeUndefined()
-      expect(await client.get('app:lock:k')).toBeDefined()
+      events.push('业务锁完成')
     })
-    expect(await client.get('app:lock:k')).toBeUndefined()
+
+    await waitingLock
+    expect(await waitingLoad).toBe('ok')
+    expect(events).toEqual(['加载完成', '业务锁完成', '下一把业务锁'])
   })
 
   it('clear 会等待正在进行的写入后再清理缓存', async () => {
-    const delayedBlob = createDelayedBlob()
-
-    const setting = client.set(':cache:delayed-clear', delayedBlob.blob)
-    await delayedBlob.started
+    const release = delayNextWrite()
+    const setting = client.set(':cache:delayed-clear', 'value')
     const clearing = client.clear('')
-    await new Promise((resolve) => setTimeout(resolve, 10))
-    delayedBlob.release()
+    await sleep(10)
+    release()
 
     await setting
     await clearing
@@ -335,8 +308,29 @@ describe('FileAdapter（基础功能）', () => {
     expect(await client.get(' :cache:key')).toBe('新值')
   })
 
+  it('文件操作队列达到上限时拒绝新任务', async () => {
+    const limited = new FileAdapter(dir, { maxPending: 0 })
+    const release = delayNextWrite()
+    const setting = limited.set('first', 'value')
+
+    await expect(limited.set('second', 'value')).rejects.toThrow(
+      'Too many pending tasks',
+    )
+    release()
+    await setting
+    await limited.close()
+  })
+
   it('close 可以正常调用', async () => {
     await expect(client.close()).resolves.toBeUndefined()
+  })
+
+  it('缓存目录被外部清除后可以重新写入', async () => {
+    const key = 'app:cache:k'
+    await client.set(key, 'old')
+    await rm(join(dir, digest('app'), 'cache'), { recursive: true })
+    await client.set(key, 'new')
+    expect(await client.get(key)).toBe('new')
   })
 
   it('不同实例可以共享同一目录', async () => {
@@ -364,31 +358,13 @@ const cacheFilePaths = (dir: string, key: string) => {
   }
 }
 
-const writeRaw = async (fp: string, content: string): Promise<void> => {
-  await writeFile(fp, content, 'utf-8')
-}
-
-const createDelayedBlob = () => {
-  let markStarted!: () => void
-  let release!: () => void
-  const started = new Promise<void>((resolve) => {
-    markStarted = resolve
+/** 暂停下一次文件写入，返回用于恢复写入的函数。 */
+const delayNextWrite = (): (() => void) => {
+  const { promise, resolve } = Promise.withResolvers<void>()
+  const write = fs.writeFile
+  vi.spyOn(fs, 'writeFile').mockImplementationOnce(async (...args) => {
+    await promise
+    await write(...args)
   })
-  const gate = new Promise<void>((resolve) => {
-    release = resolve
-  })
-
-  class DelayedBlob extends Blob {
-    override async arrayBuffer(): Promise<ArrayBuffer> {
-      markStarted()
-      await gate
-      return super.arrayBuffer()
-    }
-  }
-
-  return {
-    blob: new DelayedBlob(['data']),
-    started,
-    release,
-  }
+  return resolve
 }
