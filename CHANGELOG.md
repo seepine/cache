@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file. See [commit-and-tag-version](https://github.com/absolute-version/commit-and-tag-version) for commit guidelines.
 
+## [0.2.0](https://github.com/seepine/cache/compare/v0.1.6...v0.2.0) (2027-01-01)
+
+
+### Bug Fixes
+
+* **cache:** separate lock keys and scope clear by namespace ([c2d5a0e](https://github.com/seepine/cache/commit/c2d5a0ec7e50608b38b810a08d3e48eecce369d0))
+* **lock:** preserve async context for queued lock callbacks ([49ba133](https://github.com/seepine/cache/commit/49ba13348b77b769dc2791bc78eb86e5a7417f7e))
+* **test:** stabilize sleep test against early timer firing in CI ([c641593](https://github.com/seepine/cache/commit/c641593b4d915c6eee1accae06fa4fd8023984d4))
+
 ## [0.1.6](https://github.com/seepine/cache/compare/v0.1.5...v0.1.6) (2026-08-28)
 
 
