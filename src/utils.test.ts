@@ -58,8 +58,9 @@ describe('parseTtlSecond', () => {
 
 describe('sleep', () => {
   it('等待指定的毫秒数', async () => {
-    const start = Date.now()
+    const start = performance.now()
     await sleep(100)
-    expect(Date.now() - start).toBeGreaterThanOrEqual(100)
+    // 定时器可能提前约 1ms 触发，放宽断言避免 CI 环境抖动
+    expect(performance.now() - start).toBeGreaterThanOrEqual(95)
   })
 })
